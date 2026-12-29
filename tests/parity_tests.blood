@@ -1,0 +1,279 @@
+// Parity tests against the Python/Rust reference fixtures in tests/fixtures/.
+namespace neakasa.parity_tests
+
+priv fn read_fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { neakasa.Error } {
+    neakasa.state.read_json_value("tests/fixtures/$name")?
+}
+
+test "aes matches python byte for byte including empty aligned and unicode" {
+    provide { std.sys.Host } {
+        let f = read_fixture("crypto.json")?
+        let cases = neakasa.json.list_items(neakasa.json.field(f, "boot"))
+        assert cases.len() == 5
+        for c in cases {
+            let plain = neakasa.json.val_str(neakasa.json.field(c, "plain"))
+            let cipher = neakasa.json.val_str(neakasa.json.field(c, "cipher"))
+            assert neakasa.auth.boot_encrypt(plain)? == cipher
+            assert neakasa.auth.decrypt_login_token(cipher)? == plain
+        }
+    }
+}
+
+test "password and session token match python" {
+    provide { std.sys.Host } {
+        let f = read_fixture("crypto.json")?
+        assert neakasa.auth.md5_double_hex("synthetic-password") == neakasa.json.val_str(neakasa.json.field(f, "double_md5"))
+        let token = "cafef00dcafef00dcafef00dcafef00d"
+        let actual = neakasa.auth.session_token(
+            token,
+            "0123456789abcdef",
+            "abcdef0123456789",
+            1_700_000_000_500,
+        )?
+        assert actual == neakasa.json.val_str(neakasa.json.field(f, "session_token"))
+        let bad_key = try {
+            let _ = neakasa.auth.aes_encrypt("hello", std.bytes.of_str("short"), std.bytes.of_str("short"))?
+            false
+        } catch {
+            neakasa.Error.Crypto => true,
+            _ => false,
+        }
+        assert bad_key
+        let bad_b64 = try {
+            let _ = neakasa.auth.decrypt_login_token("invalid base64")?
+            false
+        } catch {
+            neakasa.Error.Crypto => true,
+            _ => false,
+        }
+        assert bad_b64
+    }
+}
+
+test "http date formatter matches rfc 7231 fixture timestamp" {
+    assert neakasa.auth.format_http_date(1_779_157_013) == "Tue, 19 May 2026 02:16:53 GMT"
+}
+
+test "iot signatures match python" {
+    provide { std.sys.Host } {
+        let f = read_fixture("crypto.json")?
+        let body = neakasa.json.val_str(neakasa.json.field(f, "iot_body"))
+        let headers = neakasa.auth.iot_headers(
+            "/test?x-ca-request-id=fixed",
+            std.bytes.of_str(body),
+            1_779_157_013_115,
+            "fixed",
+            "Tue, 19 May 2026 02:16:53 GMT",
+        )
+        let expected = neakasa.json.field(f, "iot_headers")
+        let entries = neakasa.json.obj_entries(expected)
+        assert headers.len() == entries.len()
+        for e in entries {
+            assert headers.lookup(e.0) == .Some(neakasa.json.val_str(e.1))
+        }
+    }
+}
+
+test "openaccount signatures and wire encoding match python" {
+    provide { std.sys.Host } {
+        let f = read_fixture("crypto.json")?
+        let inner = std.json.object()
+        inner.push("k", neakasa.json.str_val("a&b"))
+        let body = std.json.object()
+        body.push("request", inner.finish())
+        let (canonical, wire) = neakasa.auth.oa_body(body.finish())?
+        assert canonical == "request={\"k\":\"a&b\"}"
+        assert wire == "request=%7B%22k%22%3A%22a%26b%22%7D"
+        let headers = neakasa.auth.oa_headers(
+            "/api/prd/connect.json",
+            canonical,
+            1_779_157_013,
+            "fixed",
+            "Tue, 19 May 2026 02:16:53 GMT",
+        )
+        let expected = neakasa.json.field(f, "oa_headers")
+        let entries = neakasa.json.obj_entries(expected)
+        assert headers.len() == entries.len()
+        for e in entries {
+            assert headers.lookup(e.0) == .Some(neakasa.json.val_str(e.1))
+        }
+    }
+}
+
+test "mqtt bootstrap matches python and regions are preserved" {
+    provide { std.sys.Host } {
+        let f = read_fixture("crypto.json")?
+        let actual = neakasa.auth.mqtt_auth_info(
+            1_779_157_013_115,
+            "cdf9bxg7",
+            "m7yr2bp9zoxn9aj5e6yvbgsl7v3rxqdk",
+        )
+        assert neakasa.json.values_equal(actual, neakasa.json.field(f, "mqtt_auth"))
+
+        let (host, cid, user, password) = neakasa.stream.mqtt_credentials(
+            "pk",
+            "device",
+            "secret",
+            "eu-central-1.api-iot.aliyuncs.com",
+        )
+        assert host == "pk.iot-as-mqtt.eu-central-1.aliyuncs.com"
+        assert user == "device&pk"
+        assert cid == "device&pk|securemode=2,signmethod=hmacsha1,ext=1|"
+        let expected_pw = std.text.ascii_upper_str(
+            neakasa.auth.hex(neakasa.auth.hmac_sha1(
+                std.bytes.of_str("secret"),
+                std.bytes.of_str("clientIddevice&pkdeviceNamedeviceproductKeypk"),
+            )),
+        )
+        assert password == expected_pw
+    }
+}
+
+test "explicit iot envelope has no fastjson refs" {
+    let payload = std.json.object()
+    payload.push("iotId", neakasa.json.str_val("device"))
+    let v = neakasa.auth.iot_envelope(payload.finish(), "1.0.4", .Some("token"), "en-US", "request")
+    let expected = std.json.Value.parse("{\"id\":\"request\",\"version\":\"1.0\",\"request\":{\"apiVer\":\"1.0.4\",\"language\":\"en-US\",\"iotToken\":\"token\"},\"params\":{\"iotId\":\"device\"}}")?
+    assert neakasa.json.values_equal(v, expected)
+}
+
+test "models match python reference" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let f = read_fixture("models.json")?
+            assert neakasa.json.values_equal(
+                neakasa.DeviceStatus.from_response(neakasa.json.field(f, "properties")).to_json(),
+                neakasa.json.field(f, "status"),
+            )
+            assert neakasa.json.values_equal(
+                neakasa.Cat.from_api(neakasa.json.field(f, "cat_raw")).to_json(),
+                neakasa.json.field(f, "cat"),
+            )
+            assert neakasa.json.values_equal(
+                neakasa.Device.from_api(neakasa.json.field(f, "device_raw")).to_json(),
+                neakasa.json.field(f, "device"),
+            )
+            let rec = neakasa.ToiletRecord.from_api(neakasa.json.field(f, "record_raw"))
+            assert neakasa.json.values_equal(rec.to_json(), neakasa.json.field(f, "record"))
+            assert rec.duration_seconds() == 47
+            assert neakasa.json.values_equal(
+                neakasa.DailyStatistics.from_api(neakasa.json.field(f, "statistics_raw")).to_json(),
+                neakasa.json.field(f, "statistics"),
+            )
+            let .Some(upd) = neakasa.StatusUpdate.from_push(neakasa.json.field(f, "push")) else {
+                assert false
+                return
+            }
+            let upd_json = neakasa.json.obj_without_field(upd.to_json(), "received_at")
+            assert neakasa.json.values_equal(upd_json, neakasa.json.field(f, "update"))
+        }
+    }
+}
+
+test "unknown enum codes and partial pushes are handled" {
+    provide { std.sys.Clock.Fixed } {
+        assert neakasa.OperatingState.from_i64(999) == neakasa.OperatingState.Unknown
+        assert neakasa.RecordType.from_i64(999) == neakasa.RecordType.Other
+        assert neakasa.CatGender.from_i64(999) == neakasa.CatGender.Unknown
+
+        let missing_items = std.json.Value.parse("{\"params\":{\"deviceName\":\"x\"}}")?
+        assert neakasa.StatusUpdate.from_push(missing_items).is_none()
+
+        let partial = std.json.Value.parse("{\"params\":{\"deviceName\":\"x\",\"items\":{\"newThing\":{\"value\":[1,2]},\"invalid\":3}}}")?
+        let .Some(upd) = neakasa.StatusUpdate.from_push(partial) else {
+            assert false
+            return
+        }
+        let expected_changes = std.json.Value.parse("{\"newThing\":[1,2]}")?
+        assert neakasa.json.values_equal(upd.changes, expected_changes)
+
+        let str_sand = std.json.Value.parse("{\"Sand\":{\"value\":{\"percent\":\"42\"}}}")?
+        assert neakasa.DeviceStatus.from_response(str_sand).sand_percent == 42
+    }
+}
+
+test "android import and python session roundtrip" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let f = read_fixture("android.json")?
+            let saved = neakasa.state.decode_android_session(
+                neakasa.json.val_str(neakasa.json.field(f, "user_xml")),
+                neakasa.json.val_str(neakasa.json.field(f, "secure_xml")),
+            )?
+            assert saved.session.user_id == "456"
+            assert saved.session.user_token == "test-token"
+            assert saved.session.iot_token == "test-iot"
+            assert saved.base_url == neakasa.Region.Us.web_url()
+
+            let serialized = neakasa.json.obj_without_field(saved.session.to_json(), "iot_host")
+            let restored = neakasa.LoginResult.from_json(serialized)?
+            assert restored.iot_host == neakasa.constants.US_GATEWAY
+            let shown = std.text.show(restored)
+            assert !shown.contains("test-token")
+            assert shown == "LoginResult([redacted])"
+        }
+    }
+}
+
+test "login token accepts server metadata after authentication fields" {
+    provide { std.sys.Clock.Fixed } {
+        let enc = neakasa.auth.boot_encrypt("token@123@0123456789abcdef@abcdef0123456789@metadata")?
+        let ui = std.json.object()
+        ui.push("aliUserId", neakasa.json.i64_val(456))
+        let raw = std.json.object()
+        raw.push("loginToken", neakasa.json.str_val(enc))
+        raw.push("userInfo", ui.finish())
+        let login = neakasa.LoginResult.from_api(raw.finish())?
+        assert login.user_id == "456"
+        assert login.user_token == "token"
+        assert login.aes_iv == "abcdef0123456789"
+    }
+}
+
+test "saved sessions are atomic and private" {
+    provide { std.sys.Host } {
+        let f = read_fixture("android.json")?
+        let login = neakasa.LoginResult.from_api(neakasa.json.field(f, "user"))?
+        let tmp = std.r#test.TempDir.with_prefix("neakasa-state-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "state")
+        neakasa.state.save_session(path, login.clone(), neakasa.Region.Us.web_url())?
+        let saved = neakasa.state.read_saved_session(std.path.join(path, "session.json"))?
+        assert neakasa.json.values_equal(saved.session.to_json(), login.to_json())
+        neakasa.state.save_session(path, login, neakasa.Region.Us.web_url())?
+        let entries = std.sys.Fs.list(path)?
+        assert entries.len() == 1
+        let dir_stat = std.sys.Fs.stat(path)?
+        assert (dir_stat.mode & 0o777) == 0o700
+        let file_stat = std.sys.Fs.stat(std.path.join(path, "session.json"))?
+        assert (file_stat.mode & 0o777) == 0o600
+    }
+}
+
+test "reconnect backoff is bounded and bad policies rejected" {
+    let p = neakasa.stream.ReconnectPolicy.default()
+    p.validate()?
+    assert p.delay_for_ms(1) == 1_000
+    assert p.delay_for_ms(3) == 4_000
+    assert p.delay_for_ms(100_000) == 60_000
+
+    let bad_zero = neakasa.stream.ReconnectPolicy { max_attempts: 0, ..p }
+    let rejected_zero = try {
+        bad_zero.validate()?
+        false
+    } catch {
+        neakasa.Error.InvalidInput { .. } => true,
+        _ => false,
+    }
+    assert rejected_zero
+
+    let bad_mult = neakasa.stream.ReconnectPolicy { multiplier: 0.5, ..p }
+    let rejected_mult = try {
+        bad_mult.validate()?
+        false
+    } catch {
+        neakasa.Error.InvalidInput { .. } => true,
+        _ => false,
+    }
+    assert rejected_mult
+}

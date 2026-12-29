@@ -1,0 +1,316 @@
+// TLS-verified MQTT property updates with bounded exponential reconnection.
+namespace neakasa.stream
+
+@derive(Copy, Eq, Show)
+pub struct ReconnectPolicy {
+    pub max_attempts: u64 = 5
+    pub initial_delay_ms: u64 = 1_000
+    pub max_delay_ms: u64 = 60_000
+    pub multiplier: f64 = 2.0
+}
+
+pub fn ReconnectPolicy.default() -> ReconnectPolicy {
+    ReconnectPolicy {}
+}
+
+pub fn ReconnectPolicy.validate(p: ReconnectPolicy) fails { neakasa.Error } {
+    if p.max_attempts == 0 || !std.f64.is_finite(p.multiplier) || p.multiplier < 1.0 {
+        fail neakasa.Error.InvalidInput { detail: "invalid reconnect policy" }
+    }
+}
+
+pub fn ReconnectPolicy.delay_for_ms(p: ReconnectPolicy, attempt: u64) -> u64 {
+    let exp = if attempt > 0 { (attempt - 1).to_f64() } else { 0.0 }
+    let initial_s = p.initial_delay_ms.to_f64() / 1000.0
+    let max_s = p.max_delay_ms.to_f64() / 1000.0
+    let raw_s = initial_s * std.f64.pow(p.multiplier, exp)
+    let clamped_s = if std.f64.is_finite(raw_s) {
+        std.f64.min(raw_s, max_s)
+    } else {
+        max_s
+    }
+    (clamped_s * 1000.0).to_u64()
+}
+
+pub struct StreamOptions {
+    pub reconnect: Option<ReconnectPolicy> = .Some(ReconnectPolicy.default())
+    pub ca_certs: Option<str> = .None
+    pub timeout_ms: u64 = 20_000
+    /// Optional custom broker address; TLS verification still applies.
+    pub broker_endpoint: Option<(str, u16)> = .None
+}
+
+pub fn StreamOptions.default() -> StreamOptions {
+    StreamOptions {}
+}
+
+pub struct MqttCredentials {
+    pub host: str
+    pub port: u16
+    pub client_id: str
+    pub username: str
+    pub password: str
+    pub product_key: str
+    pub device_name: str
+}
+
+pub fn random_auth_info(now_ms: u64) -> std.json.Value needs { std.sys.Random } fails { neakasa.Error } {
+    let cid = neakasa.auth.uuid_v4_simple()?
+    let sn = neakasa.auth.uuid_v4_simple()?
+    neakasa.auth.mqtt_auth_info(now_ms, cid[0..8], sn)
+}
+
+pub fn mqtt_credentials(pk: str, dn: str, secret: str, gateway: str) -> (str, str, str, str) {
+    let idx = try {
+        gateway.find(".api-iot.aliyuncs.com")?
+    } catch {
+        NotFound => 0u64,
+    }
+    let area = if idx > 0 { gateway[0..idx] } else { "us-east-1" }
+    let bare = "$dn&$pk"
+    let canonical = "clientId${bare}deviceName${dn}productKey${pk}"
+    let password = std.text.ascii_upper_str(
+        neakasa.auth.hex(neakasa.auth.hmac_sha1(std.bytes.of_str(secret), std.bytes.of_str(canonical))),
+    )
+    (
+        "$pk.iot-as-mqtt.$area.aliyuncs.com",
+        "$bare|securemode=2,signmethod=hmacsha1,ext=1|",
+        bare,
+        password,
+    )
+}
+
+pub fn derive_mqtt_credentials(
+    transport: neakasa.transport.Transport,
+    gateway: str,
+) -> MqttCredentials needs { http.Client, std.sys.Clock, std.sys.Random } fails { neakasa.Error } {
+    let payload = std.json.object()
+    payload.push("authInfo", random_auth_info(neakasa.auth.now_ms())?)
+    let triple = neakasa.unwrap_iot(
+        transport.iot(gateway, "/app/aepauth/handle", "1.0.0", .None, payload.finish(), "en-US")?,
+    )?
+    let pk = try { neakasa.json.nonempty_str(neakasa.json.field(triple, "productKey"))? } catch { _ => fail neakasa.Error.Api { code: -1 } }
+    let dn = try { neakasa.json.nonempty_str(neakasa.json.field(triple, "deviceName"))? } catch { _ => fail neakasa.Error.Api { code: -1 } }
+    let secret = try { neakasa.json.nonempty_str(neakasa.json.field(triple, "deviceSecret"))? } catch { _ => fail neakasa.Error.Api { code: -1 } }
+    let (host, client_id, username, password) = mqtt_credentials(pk, dn, secret, gateway)
+    MqttCredentials {
+        host,
+        port: 1883,
+        client_id,
+        username,
+        password,
+        product_key: pk,
+        device_name: dn,
+    }
+}
+
+pub fn is_known_property(key: str) -> bool {
+    match key {
+        "silent_mode"
+        | "child_lock"
+        | "auto_level"
+        | "young_cat_mode"
+        | "cleaning_enabled"
+        | "cat_present"
+        | "needs_cleaning"
+        | "bucket_full"
+        | "sand_percent"
+        | "cat_stay_seconds"
+        | "last_sand_added"
+        | "last_action"
+        | "operating_state" => true,
+        _ => false,
+    }
+}
+
+pub fn handle_push_message(topic: str, payload: [u8]) -> Option<neakasa.StatusUpdate> needs { std.sys.Clock } {
+    if !topic.ends_with("/thing/properties") {
+        return .None
+    }
+    let value = try {
+        std.json.Value.parse_bytes(payload)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(update) = neakasa.StatusUpdate.from_push(value) else {
+        return .None
+    }
+    if update.changes.len() == 0 {
+        return .None
+    }
+    .Some(update)
+}
+
+/// Lazily constructed stream; `start` and `stop` are idempotent.
+pub struct StatusStream {
+    priv transport: neakasa.transport.Transport
+    priv login: neakasa.LoginResult
+    priv options: StreamOptions
+    priv mqtt: Option<neakasa.mqtt.MqttTransport> = .None
+    priv running: bool = false
+}
+
+pub fn StatusStream.new(
+    transport: neakasa.transport.Transport,
+    login: neakasa.LoginResult,
+    options: StreamOptions,
+) -> StatusStream fails { neakasa.Error } {
+    if login.iot_token.is_empty() {
+        fail neakasa.Error.NotAuthenticated
+    }
+    if options.reconnect is .Some(policy) {
+        policy.validate()?
+    }
+    StatusStream {
+        transport: transport.clone(),
+        login: login.clone(),
+        options: options.clone(),
+    }
+}
+
+pub fn StatusStream.is_running(s: StatusStream) -> bool {
+    s.running
+}
+
+priv fn open_mqtt(
+    transport: neakasa.transport.Transport,
+    login: neakasa.LoginResult,
+    options: StreamOptions,
+) -> neakasa.mqtt.MqttTransport needs { http.Client, neakasa.mqtt.MqttSession, std.sys.Clock, std.sys.Random } fails { neakasa.Error } {
+    let creds = derive_mqtt_credentials(transport, login.iot_host)?
+    let (host, port) = match options.broker_endpoint {
+        .Some(ep) => (ep.0.clone(), ep.1),
+        .None => (creds.host.clone(), creds.port),
+    }
+    let cfg = neakasa.mqtt.ConnectConfig {
+        host,
+        port,
+        client_id: creds.client_id.clone(),
+        username: creds.username.clone(),
+        password: creds.password.clone(),
+        ca_certs: options.ca_certs.clone(),
+        timeout_ms: options.timeout_ms,
+    }
+    let t = neakasa.mqtt.MqttTransport.new(creds.product_key, creds.device_name, cfg)
+    let ok = try {
+        t.connect()?
+        t.subscribe("${t.topic_prefix}/app/down/#", 1)?
+        t.bind_account(login.iot_token, options.timeout_ms)?
+        true
+    } catch {
+        e => {
+            t.disconnect()
+            fail e
+        },
+    }
+    let _ = ok
+    t
+}
+
+pub fn StatusStream.connect(
+    transport: neakasa.transport.Transport,
+    login: neakasa.LoginResult,
+    options: StreamOptions,
+) -> StatusStream needs { http.Client, neakasa.mqtt.MqttSession, std.sys.Clock, std.sys.Random } fails { neakasa.Error } {
+    let s = StatusStream.new(transport, login, options)?
+    s.start()?
+    s
+}
+
+pub fn StatusStream.start(mut s: StatusStream) needs { http.Client, neakasa.mqtt.MqttSession, std.sys.Clock, std.sys.Random } fails { neakasa.Error } {
+    if s.running {
+        return
+    }
+    let conn = open_mqtt(s.transport, s.login, s.options)?
+    s.mqtt = .Some(conn)
+    s.running = true
+}
+
+pub fn StatusStream.stop(mut s: StatusStream) needs { neakasa.mqtt.MqttSession } {
+    let prev = std.mem.replace(mut s.mqtt, .None)
+    if prev is .Some(m) {
+        let cur = m
+        cur.disconnect()
+    }
+    s.running = false
+}
+
+priv fn attempt_reconnect(mut s: StatusStream) -> bool needs { http.Client, neakasa.mqtt.MqttSession, std.sys.Clock, std.sys.Random } {
+    let .Some(policy) = s.options.reconnect else {
+        return false
+    }
+    for attempt in 1..=policy.max_attempts {
+        let delay = policy.delay_for_ms(attempt)
+        if delay > 0 {
+            std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+        }
+        let next = try {
+            let m = open_mqtt(s.transport, s.login, s.options)?
+            Option<neakasa.mqtt.MqttTransport>.Some(m)
+        } catch {
+            neakasa.Error.Mqtt
+            | neakasa.Error.Transport
+            | neakasa.Error.Timeout
+            | neakasa.Error.Http { .. }
+            | neakasa.Error.Api { .. }
+            | neakasa.Error.SessionExpired { .. } => Option<neakasa.mqtt.MqttTransport>.None,
+            _ => Option<neakasa.mqtt.MqttTransport>.None,
+        }
+        if next is .Some(conn) {
+            s.mqtt = .Some(conn)
+            return true
+        }
+    }
+    false
+}
+
+/// Pulls the next status update, transparently reconnecting per `ReconnectPolicy` on disconnect.
+pub fn StatusStream.next(mut s: StatusStream) -> Option<neakasa.StatusUpdate> needs { http.Client, neakasa.mqtt.MqttSession, std.sys.Clock, std.sys.Random } fails { neakasa.Error } {
+    if !s.running {
+        return .None
+    }
+    loop {
+        let taken = std.mem.replace(mut s.mqtt, .None)
+        let .Some(cur) = taken else {
+            s.running = false
+            return .None
+        }
+        let outcome = try {
+            let o = cur.next_message(s.options.timeout_ms)?
+            Result<neakasa.mqtt.PollOutcome, neakasa.Error>.Ok(o)
+        } catch {
+            e => Result<neakasa.mqtt.PollOutcome, neakasa.Error>.Err(e),
+        }
+        match outcome {
+            .Ok(.Message { topic, payload }) => {
+                s.mqtt = .Some(cur)
+                if handle_push_message(topic, payload) is .Some(update) {
+                    return .Some(update)
+                }
+            },
+            .Ok(.TimedOut) => {
+                s.mqtt = .Some(cur)
+            },
+            .Ok(.Closed) => {
+                cur.disconnect()
+                if !attempt_reconnect(mut s) {
+                    s.running = false
+                    if s.options.reconnect.is_some() {
+                        fail neakasa.Error.Mqtt
+                    }
+                    fail neakasa.Error.Transport
+                }
+            },
+            .Err(err) => {
+                cur.disconnect()
+                if !attempt_reconnect(mut s) {
+                    s.running = false
+                    if s.options.reconnect.is_some() {
+                        fail neakasa.Error.Mqtt
+                    }
+                    fail err
+                }
+            },
+        }
+    }
+}

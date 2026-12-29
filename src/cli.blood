@@ -1,0 +1,407 @@
+// Native Blood Neakasa API CLI; compatible with the existing Python/Rust state files.
+namespace neakasa.cli
+
+pub const VERSION: str = "0.1.0"
+
+pub enum Command {
+    Cats
+    Status
+    History
+    Properties
+    Devices
+    Statistics { start: i64, end: i64, zone_seconds: i32 }
+    Watch
+    SetCatWeight { cat_id: i64, weight: f64, unit: neakasa.WeightUnit, zone_seconds: i32 }
+}
+
+pub struct Args {
+    pub login: bool = false
+    pub import_session: bool = false
+    pub state_dir: Option<str> = .None
+    pub command: Command = .Cats
+}
+
+pub enum ParseAction {
+    Help
+    Version
+    Run { args: Args }
+}
+
+pub fn help_text() -> str {
+    "Native Blood Neakasa API; compatible with the existing Python and Rust state files\n\nUsage: neakasa-api [OPTIONS] [COMMAND]\n\nCommands:\n  cats            List cat profiles (default)\n  status          Show parsed device status\n  history         Show 24-hour toilet records\n  properties      Show raw device properties (can include owner identifiers)\n  devices         List account devices\n  statistics      Show daily toilet statistics (--start, --end, --zone-seconds)\n  watch           Stream property updates until interrupted\n  set-cat-weight  Update only the specified cat's weight, then verify all profiles\n\nOptions:\n      --login                Perform fresh REST/OpenAccount/IoT login\n      --import-session       Import session from Android via adb\n      --state-dir <PATH>     Override private state directory\n  -h, --help                 Print help\n  -V, --version              Print version\n"
+}
+
+priv fn take_value(argv: [str], mut i: u64, flag: str) -> str fails { neakasa.Error } {
+    if i + 1 >= argv.len() {
+        fail neakasa.Error.InvalidInput { detail: "missing value for $flag" }
+    }
+    i += 1
+    argv[i].clone()
+}
+
+pub fn parse_args(argv: [str]) -> ParseAction fails { neakasa.Error } {
+    let login = false
+    let import_session = false
+    let state_dir: Option<str> = .None
+    let subcmd: Option<str> = .None
+    let start_opt: Option<i64> = .None
+    let end_opt: Option<i64> = .None
+    let zone_seconds: i32 = 0
+    let cat_id_opt: Option<i64> = .None
+    let weight_opt: Option<f64> = .None
+    let unit_opt: Option<neakasa.WeightUnit> = .None
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let tok = argv[i]
+        if tok == "-h" || tok == "--help" {
+            return .Help
+        }
+        if tok == "-V" || tok == "--version" {
+            return .Version
+        }
+        if tok == "--login" {
+            login = true
+        } else if tok == "--import-session" {
+            import_session = true
+        } else if tok == "--state-dir" {
+            state_dir = .Some(take_value(argv, mut i, "--state-dir")?)
+        } else if tok.starts_with("--state-dir=") {
+            state_dir = .Some(tok[12..tok.len()].clone())
+        } else if tok == "--start" {
+            let raw = take_value(argv, mut i, "--start")?
+            let parsed = try { std.num.parse_i64(raw)? } catch { _ => fail neakasa.Error.InvalidInput { detail: "invalid --start" } }
+            start_opt = .Some(parsed)
+        } else if tok == "--end" {
+            let raw = take_value(argv, mut i, "--end")?
+            let parsed = try { std.num.parse_i64(raw)? } catch { _ => fail neakasa.Error.InvalidInput { detail: "invalid --end" } }
+            end_opt = .Some(parsed)
+        } else if tok == "--zone-seconds" {
+            let raw = take_value(argv, mut i, "--zone-seconds")?
+            let parsed = try { std.num.parse_i64(raw)? } catch { _ => fail neakasa.Error.InvalidInput { detail: "invalid --zone-seconds" } }
+            zone_seconds = parsed.to_i32()
+        } else if tok == "--cat-id" {
+            let raw = take_value(argv, mut i, "--cat-id")?
+            let parsed = try { std.num.parse_i64(raw)? } catch { _ => fail neakasa.Error.InvalidInput { detail: "invalid --cat-id" } }
+            cat_id_opt = .Some(parsed)
+        } else if tok == "--weight" {
+            let raw = take_value(argv, mut i, "--weight")?
+            let parsed = try { std.num.parse_f64(raw)? } catch { _ => fail neakasa.Error.InvalidInput { detail: "invalid --weight" } }
+            weight_opt = .Some(parsed)
+        } else if tok == "--unit" {
+            let raw = take_value(argv, mut i, "--unit")?
+            let .Some(u) = neakasa.WeightUnit.from_str(raw) else {
+                fail neakasa.Error.InvalidInput { detail: "unit must be kg or lb" }
+            }
+            unit_opt = .Some(u)
+        } else if !tok.starts_with("-") && subcmd.is_none() {
+            subcmd = .Some(tok.clone())
+        } else {
+            fail neakasa.Error.InvalidInput { detail: "unexpected argument: $tok" }
+        }
+        i += 1
+    }
+
+    if login && import_session {
+        fail neakasa.Error.InvalidInput { detail: "--login conflicts with --import-session" }
+    }
+
+    let command = match subcmd ?? "cats" {
+        "cats" => Command.Cats,
+        "status" => Command.Status,
+        "history" => Command.History,
+        "properties" => Command.Properties,
+        "devices" => Command.Devices,
+        "watch" => Command.Watch,
+        "statistics" => {
+            let .Some(start) = start_opt else {
+                fail neakasa.Error.InvalidInput { detail: "statistics requires --start" }
+            }
+            let .Some(end) = end_opt else {
+                fail neakasa.Error.InvalidInput { detail: "statistics requires --end" }
+            }
+            Command.Statistics { start, end, zone_seconds }
+        },
+        "set-cat-weight" => {
+            let .Some(cat_id) = cat_id_opt else {
+                fail neakasa.Error.InvalidInput { detail: "set-cat-weight requires --cat-id" }
+            }
+            let .Some(weight) = weight_opt else {
+                fail neakasa.Error.InvalidInput { detail: "set-cat-weight requires --weight" }
+            }
+            let .Some(unit) = unit_opt else {
+                fail neakasa.Error.InvalidInput { detail: "set-cat-weight requires --unit" }
+            }
+            Command.SetCatWeight { cat_id, weight, unit, zone_seconds }
+        },
+        other => fail neakasa.Error.InvalidInput { detail: "unknown command: $other" },
+    }
+
+    .Run {
+        args: Args { login, import_session, state_dir, command },
+    }
+}
+
+pub fn format_error_json(err: neakasa.Error) -> str {
+    let ob = std.json.object()
+    ob.push("error", neakasa.json.str_val(err.kind()))
+    match err.code() {
+        .Some(c) => ob.push("code", neakasa.json.i64_val(c)),
+        .None => ob.push("code", std.json.Value.Null),
+    }
+    ob.push("hint", neakasa.json.str_val("If authentication expired, retry with --login."))
+    ob.finish().encode()
+}
+
+priv fn sort_cats_by_id(mut cats: Vec<neakasa.Cat>) {
+    cats.sort_by { (a: neakasa.Cat, b: neakasa.Cat) -> Ordering =>
+        if a.id < b.id {
+            Ordering.Less
+        } else if a.id > b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+pub fn execute(
+    mut client: neakasa.NeakasaClient,
+    device: neakasa.Device,
+    command: Command,
+) -> Option<std.json.Value> needs { http.Client, neakasa.mqtt.MqttSession, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { neakasa.Error } {
+    let name = device.device_name.clone()
+    let row = std.json.object()
+    row.push("device_name", neakasa.json.str_val(name))
+    row.push("product", neakasa.json.str_val(device.product_name))
+
+    match command {
+        .Cats => {
+            let cats = client.list_cats(name)?
+            let items: Vec<std.json.Value> = []
+            for c in cats {
+                let co = std.json.object()
+                co.push("name", neakasa.json.str_val(c.name))
+                co.push("weight", neakasa.json.f64_val(c.weight))
+                co.push("unit", neakasa.json.str_val(c.unit))
+                items.push(co.finish())
+            }
+            row.push("cats", neakasa.json.list_val(items))
+        },
+        .Status => {
+            row.push("status", client.get_status(name)?.to_json())
+        },
+        .History => {
+            let now = (neakasa.auth.now_ms() / 1000).to_i64()
+            let recs = client.get_toilet_records(name, now - 86_400, now)?
+            let items: Vec<std.json.Value> = []
+            for r in recs {
+                items.push(r.to_json())
+            }
+            row.push("records", neakasa.json.list_val(items))
+        },
+        .Properties => {
+            row.push("properties", client.get_properties(name)?)
+        },
+        .Devices => {
+            let devs = client.list_devices()?
+            let items: Vec<std.json.Value> = []
+            for d in devs {
+                items.push(d.to_json())
+            }
+            return .Some(neakasa.json.list_val(items))
+        },
+        .Statistics { start, end, zone_seconds } => {
+            let stats = client.get_toilet_statistics(name, start, end, zone_seconds)?
+            let items: Vec<std.json.Value> = []
+            for s in stats {
+                items.push(s.to_json())
+            }
+            row.push("statistics", neakasa.json.list_val(items))
+        },
+        .Watch => {
+            let stream = client.watch_status(neakasa.stream.StreamOptions.default())?
+            std.sys.Stdio.eprintln("Connected; waiting for property updates (Ctrl-C to stop).")
+            loop {
+                match stream.next()? {
+                    .Some(update) => {
+                        let line = "${update.to_json().encode()}\n"
+                        let _ = try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => break }
+                    },
+                    .None => break,
+                }
+            }
+            stream.stop()
+            return .None
+        },
+        .SetCatWeight { cat_id, weight, unit, zone_seconds } => {
+            let before = client.list_cats(name)?
+            let target_name: Option<str> = .None
+            for c in before {
+                if c.id == cat_id {
+                    target_name = .Some(c.name.clone())
+                    break
+                }
+            }
+            let .Some(tname) = target_name else {
+                fail neakasa.Error.InvalidInput { detail: "cat ID not in this device's profiles" }
+            }
+            client.set_cat_weight(name, cat_id, weight, unit, zone_seconds)?
+            let after = client.list_cats(name)?
+            let expected: Vec<neakasa.Cat> = []
+            for c in before {
+                if c.id == cat_id {
+                    expected.push(neakasa.Cat {
+                        weight,
+                        unit: unit.as_str(),
+                        ..c.clone()
+                    })
+                } else {
+                    expected.push(c.clone())
+                }
+            }
+            let actual = after.clone()
+            sort_cats_by_id(mut expected)
+            sort_cats_by_id(mut actual)
+            if expected.len() != actual.len() {
+                fail neakasa.Error.InvalidResponse
+            }
+            for idx in 0..expected.len() {
+                if expected[idx] != actual[idx] {
+                    fail neakasa.Error.InvalidResponse
+                }
+            }
+            let upd = std.json.object()
+            upd.push("name", neakasa.json.str_val(tname))
+            upd.push("weight", neakasa.json.f64_val(weight))
+            upd.push("unit", neakasa.json.str_val(unit.as_str()))
+            upd.push("verified", neakasa.json.bool_val(true))
+            row.push("updated", upd.finish())
+        },
+    }
+    .Some(neakasa.json.list_val([row.finish()]))
+}
+
+pub fn run_with_args(
+    argv: [str],
+) -> u8 needs { http.Client, neakasa.mqtt.MqttSession, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let action = try {
+        parse_args(argv)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Stdio.write_out("${format_error_json(err)}\n")? } catch { std.sys.IoError { .. } => () }
+            return 1
+        },
+    }
+    match action {
+        .Help => {
+            let _ = try { std.sys.Stdio.write_out(help_text())? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        },
+        .Version => {
+            let _ = try { std.sys.Stdio.write_out("neakasa-api $VERSION\n")? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        },
+        .Run { args } => {
+            let out = try {
+                run(args)?
+                0u8
+            } catch {
+                err => {
+                    let _ = try { std.sys.Stdio.write_out("${format_error_json(err)}\n")? } catch { std.sys.IoError { .. } => () }
+                    1u8
+                },
+            }
+            out
+        },
+    }
+}
+
+pub fn run(
+    args: Args,
+) needs { http.Client, neakasa.mqtt.MqttSession, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { neakasa.Error } {
+    let dir = match args.state_dir {
+        .Some(d) => d,
+        .None => neakasa.state.default_state_dir()?,
+    }
+    let saved = if args.import_session {
+        neakasa.state.import_android()?
+    } else {
+        neakasa.state.read_saved_session(std.path.join(dir, "session.json"))?
+    }
+    // Preserve the Python/Rust wrapper's endpoint guard when reading private state.
+    if saved.base_url != neakasa.Region.Us.web_url() {
+        fail neakasa.Error.InvalidInput { detail: "unexpected app API endpoint" }
+    }
+    let creds_path = std.path.join(dir, "credentials.json")
+    let has_creds = try {
+        std.sys.Fs.exists(creds_path)?
+    } catch {
+        std.sys.IoError { .. } => fail neakasa.Error.State,
+    }
+    let creds = if has_creds {
+        neakasa.state.read_credentials(creds_path)?
+    } else {
+        neakasa.state.Credentials {}
+    }
+    let client = neakasa.NeakasaClient.with_endpoint(creds.email, creds.password, saved.base_url, 20_000)?
+    client.resume_session(saved.session)
+    if args.login {
+        let _ = client.login(.None)?
+        let lr = client.require_session()?
+        neakasa.state.save_session(dir, lr, saved.base_url)?
+    }
+    let dev_val = neakasa.state.read_json_value(std.path.join(dir, "device.json"))?
+    let device = neakasa.Device.from_api(dev_val)
+    if device.device_name.is_empty() || device.iot_id.is_empty() {
+        fail neakasa.Error.InvalidInput { detail: "invalid saved device" }
+    }
+    client.register_device(device.clone())
+
+    let exec_result = try {
+        let maybe_v = execute(mut client, device, args.command)?
+        Result<Option<std.json.Value>, neakasa.Error>.Ok(maybe_v)
+    } catch {
+        e => Result<Option<std.json.Value>, neakasa.Error>.Err(e),
+    }
+
+    // Persist refreshes even when the original operation fails; never expose token data.
+    let save_result = try {
+        let lr = client.require_session()?
+        neakasa.state.save_session(dir, lr, saved.base_url)?
+        Result<(), neakasa.Error>.Ok(())
+    } catch {
+        e => Result<(), neakasa.Error>.Err(e),
+    }
+
+    match exec_result {
+        .Ok(.Some(value)) => {
+            match save_result {
+                .Ok(()) => {},
+                .Err(e) => fail e,
+            }
+            let pretty = neakasa.json.format_pretty(value)?
+            try {
+                std.sys.Stdio.write_out("$pretty\n")?
+            } catch {
+                std.sys.IoError { .. } => fail neakasa.Error.State,
+            }
+        },
+        .Ok(.None) => {
+            match save_result {
+                .Ok(()) => {},
+                .Err(e) => fail e,
+            }
+        },
+        .Err(err) => {
+            let _ = save_result
+            fail err
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, neakasa.mqtt.MqttSession.Live } {
+        run_with_args(std.os.args())
+    }
+}

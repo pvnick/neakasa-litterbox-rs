@@ -1,0 +1,830 @@
+// MQTT 3.1.1 wire codec, TLS transport, and mockable MqttSession service.
+namespace neakasa.mqtt
+
+pub enum Packet {
+    ConnAck { session_present: bool, return_code: u8 }
+    Publish { topic: str, packet_id: Option<u16>, qos: u8, payload: Vec<u8> }
+    PubAck { packet_id: u16 }
+    SubAck { packet_id: u16, return_codes: Vec<u8> }
+    PingResp
+    Other { packet_type: u8 }
+}
+
+pub enum DecodeResult {
+    Incomplete
+    Ready { packet: Packet, consumed: u64 }
+}
+
+pub fn validate_qos(n: u8) -> u8 fails { neakasa.Error } {
+    if n <= 2 {
+        n
+    } else {
+        fail neakasa.Error.InvalidInput { detail: "invalid QoS" }
+    }
+}
+
+priv fn push_remaining_len(mut out: std.bytes.Bytes, len: u64) fails { neakasa.Error } {
+    if len > 268_435_455 {
+        fail neakasa.Error.Mqtt
+    }
+    let x = len
+    loop {
+        let encoded = (x % 128).to_u8()
+        x = x / 128
+        if x > 0 {
+            out.push_byte(encoded | 0x80)
+        } else {
+            out.push_byte(encoded)
+            break
+        }
+    }
+}
+
+priv fn push_mqtt_str(mut out: std.bytes.Bytes, s: str) fails { neakasa.Error } {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() > 65_535 {
+        fail neakasa.Error.Mqtt
+    }
+    out.push_u16_be(bytes.len().to_u16())
+    out.push_bytes(bytes)
+}
+
+pub fn encode_connect(
+    client_id: str,
+    username: str,
+    password: str,
+    keep_alive_secs: u16,
+    clean_session: bool,
+) -> Vec<u8> fails { neakasa.Error } {
+    let body = std.bytes.Bytes.new()
+    // Protocol Name "MQTT" + Protocol Level 4 (MQTT 3.1.1)
+    push_mqtt_str(mut body, "MQTT")?
+    body.push_byte(4)
+    let flags: u8 = 0
+    if clean_session {
+        flags |= 0x02
+    }
+    if !username.is_empty() {
+        flags |= 0x80
+    }
+    if !password.is_empty() {
+        flags |= 0x40
+    }
+    body.push_byte(flags)
+    body.push_u16_be(keep_alive_secs)
+    push_mqtt_str(mut body, client_id)?
+    if !username.is_empty() {
+        push_mqtt_str(mut body, username)?
+    }
+    if !password.is_empty() {
+        push_mqtt_str(mut body, password)?
+    }
+    let pkt = std.bytes.Bytes.with_capacity(body.len() + 5)
+    pkt.push_byte(0x10)
+    push_remaining_len(mut pkt, body.len())?
+    pkt.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+pub fn encode_subscribe(packet_id: u16, topic: str, qos: u8) -> Vec<u8> fails { neakasa.Error } {
+    let q = validate_qos(qos)?
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(packet_id)
+    push_mqtt_str(mut body, topic)?
+    body.push_byte(q)
+    let pkt = std.bytes.Bytes.with_capacity(body.len() + 5)
+    pkt.push_byte(0x82)
+    push_remaining_len(mut pkt, body.len())?
+    pkt.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+pub fn encode_publish(topic: str, payload: [u8], qos: u8, packet_id: u16) -> Vec<u8> fails { neakasa.Error } {
+    let q = validate_qos(qos)?
+    let body = std.bytes.Bytes.new()
+    push_mqtt_str(mut body, topic)?
+    if q > 0 {
+        body.push_u16_be(packet_id)
+    }
+    body.push_bytes(payload)
+    let header: u8 = 0x30 | (q << 1)
+    let pkt = std.bytes.Bytes.with_capacity(body.len() + 5)
+    pkt.push_byte(header)
+    push_remaining_len(mut pkt, body.len())?
+    pkt.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+pub fn encode_puback(packet_id: u16) -> Vec<u8> {
+    let pkt = std.bytes.Bytes.with_capacity(4)
+    pkt.push_byte(0x40)
+    pkt.push_byte(2)
+    pkt.push_u16_be(packet_id)
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+pub fn encode_pingreq() -> Vec<u8> {
+    [0xc0, 0x00]
+}
+
+pub fn encode_disconnect() -> Vec<u8> {
+    [0xe0, 0x00]
+}
+
+priv fn read_u16_be(buf: [u8], at: u64) -> u16 {
+    ((buf[at].to_u16()) << 8) | buf[at + 1].to_u16()
+}
+
+pub fn decode_packet(buf: [u8]) -> DecodeResult fails { neakasa.Error } {
+    if buf.len() < 2 {
+        return .Incomplete
+    }
+    let header = buf[0]
+    let ptype = header >> 4
+    let flags = header & 0x0f
+    let rem_len: u64 = 0
+    let mult: u64 = 1
+    let idx: u64 = 1
+    loop {
+        if idx >= buf.len() {
+            return .Incomplete
+        }
+        if idx > 4 {
+            fail neakasa.Error.Mqtt
+        }
+        let b = buf[idx]
+        rem_len += ((b & 0x7f).to_u64()) * mult
+        idx += 1
+        if (b & 0x80) == 0 {
+            break
+        }
+        mult *= 128
+    }
+    let total = idx + rem_len
+    if buf.len() < total {
+        return .Incomplete
+    }
+    let body = buf[idx..total]
+    match ptype {
+        2 => {
+            if body.len() != 2 {
+                fail neakasa.Error.Mqtt
+            }
+            .Ready {
+                packet: .ConnAck {
+                    session_present: (body[0] & 0x01) != 0,
+                    return_code: body[1],
+                },
+                consumed: total,
+            }
+        },
+        3 => {
+            let qos = (flags >> 1) & 0x03
+            if body.len() < 2 {
+                fail neakasa.Error.Mqtt
+            }
+            let tlen = read_u16_be(body, 0).to_u64()
+            if 2 + tlen > body.len() {
+                fail neakasa.Error.Mqtt
+            }
+            let topic = try {
+                std.text.from_utf8_slice(body[2..(2 + tlen)])?
+            } catch {
+                std.Malformed { .. } => fail neakasa.Error.Mqtt,
+            }
+            let pos = 2 + tlen
+            let pid: Option<u16> = if qos > 0 {
+                if pos + 2 > body.len() {
+                    fail neakasa.Error.Mqtt
+                }
+                let p = read_u16_be(body, pos)
+                pos += 2
+                .Some(p)
+            } else {
+                .None
+            }
+            let payload: Vec<u8> = []
+            for i in pos..body.len() {
+                payload.push(body[i])
+            }
+            .Ready {
+                packet: .Publish { topic, packet_id: pid, qos, payload },
+                consumed: total,
+            }
+        },
+        4 => {
+            if body.len() != 2 {
+                fail neakasa.Error.Mqtt
+            }
+            .Ready {
+                packet: .PubAck { packet_id: read_u16_be(body, 0) },
+                consumed: total,
+            }
+        },
+        9 => {
+            if body.len() < 3 {
+                fail neakasa.Error.Mqtt
+            }
+            let pid = read_u16_be(body, 0)
+            let codes: Vec<u8> = []
+            for i in 2..body.len() {
+                codes.push(body[i])
+            }
+            .Ready {
+                packet: .SubAck { packet_id: pid, return_codes: codes },
+                consumed: total,
+            }
+        },
+        13 => .Ready { packet: .PingResp, consumed: total },
+        _ => .Ready { packet: .Other { packet_type: ptype }, consumed: total },
+    }
+}
+
+pub struct ConnectConfig {
+    pub host: str
+    pub port: u16
+    pub client_id: str
+    pub username: str
+    pub password: str
+    pub ca_certs: Option<str> = .None
+    pub timeout_ms: u64 = 20_000
+}
+
+pub enum PollOutcome {
+    Message { topic: str, payload: Vec<u8> }
+    TimedOut
+    Closed
+}
+
+/// Mockable service for MQTT broker I/O.
+pub service MqttSession {
+    fn open(cfg: ConnectConfig) -> u64 fails { neakasa.Error }
+    fn subscribe(handle: u64, topic: str, qos: u8) fails { neakasa.Error }
+    fn publish(handle: u64, topic: str, payload: Vec<u8>, qos: u8) fails { neakasa.Error }
+    fn poll_message(handle: u64, timeout_ms: u64) -> PollOutcome fails { neakasa.Error }
+    fn close(handle: u64)
+}
+
+pub fn build_trust_store(ca_certs: Option<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { neakasa.Error } {
+    let roots = match ca_certs {
+        .Some(path) => {
+            let pem = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                std.sys.IoError { .. } => fail neakasa.Error.State,
+            }
+            try {
+                tls.TrustStore.from_pem(pem)?
+            } catch {
+                _ => fail neakasa.Error.Crypto,
+            }
+        },
+        .None => {
+            try {
+                tls.TrustStore.system()?
+            } catch {
+                _ => tls.TrustStore.new(),
+            }
+        },
+    }
+    let bundled = try {
+        tls.TrustStore.from_pem(std.bytes.of_str(neakasa.constants.BROKER_CA_PEM))?
+    } catch {
+        _ => fail neakasa.Error.Crypto,
+    }
+    for anchor in bundled.anchors() {
+        let _ = try {
+            roots.insert_der(anchor.der)?
+        } catch {
+            _ => (),
+        }
+    }
+    roots
+}
+
+priv fn random_seed32() -> [u8; 32] needs { std.sys.Random } fails { neakasa.Error } {
+    let raw = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        std.os.Errno { .. } => fail neakasa.Error.Crypto,
+    }
+    if raw.len() != 32 {
+        fail neakasa.Error.Crypto
+    }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        seed[i] = raw[i]
+    }
+    seed
+}
+
+priv fn resolve_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { neakasa.Error } {
+    let ip = try {
+        std.sys.IpAddr.parse(host)?
+    } catch {
+        std.Malformed { .. } => {
+            let addrs = try {
+                std.sys.Dns.resolve(host)?
+            } catch {
+                _ => fail neakasa.Error.Mqtt,
+            }
+            if addrs.is_empty() {
+                fail neakasa.Error.Mqtt
+            }
+            try {
+                std.sys.IpAddr.parse(addrs[0])?
+            } catch {
+                std.Malformed { .. } => fail neakasa.Error.Mqtt,
+            }
+        },
+    }
+    match ip {
+        .V4(v4) => std.sys.SocketAddr.v4(v4, port),
+        .V6(v6) => std.sys.SocketAddr.v6(v6, port),
+    }
+}
+
+priv linear struct LiveConn {
+    stream: tls.io.Stream
+    rx: Vec<u8>
+    next_pid: u16
+    queued: Vec<(str, Vec<u8>)>
+}
+
+priv fn close_live_conn(move c: LiveConn) needs { std.sys.Net } {
+    let LiveConn { stream, .. } = c
+    stream.close()
+}
+
+priv fn tls_write_all(move stream: tls.io.Stream, data: [u8]) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock } fails { neakasa.Error } {
+    let cur = stream
+    let pos: u64 = 0
+    while pos < data.len() {
+        let (next, flow) = cur.write(data[pos..data.len()])
+        cur = next
+        match flow {
+            .Moved { n } => pos += n,
+            .Blocked => std.sys.Clock.sleep(std.time.millis(5)),
+            .Ended | .Failed { .. } => {
+                cur.close()
+                fail neakasa.Error.Mqtt
+            },
+        }
+    }
+    loop {
+        match cur.flush() {
+            .Done => break,
+            .Pending => std.sys.Clock.sleep(std.time.millis(5)),
+            .Failed { .. } => {
+                cur.close()
+                fail neakasa.Error.Mqtt
+            },
+        }
+    }
+    cur
+}
+
+priv fn consume_prefix(mut buf: Vec<u8>, n: u64) {
+    if n >= buf.len() {
+        buf.clear()
+        return
+    }
+    let rest = Vec.with_capacity<u8>(buf.len() - n)
+    for i in n..buf.len() {
+        rest.push(buf[i])
+    }
+    buf = rest
+}
+
+priv fn read_next_packet(move conn: LiveConn, timeout_ms: u64) -> (LiveConn, Option<Packet>) needs { std.sys.Net, std.sys.Clock } fails { neakasa.Error } {
+    let deadline = neakasa.auth.now_ms() + timeout_ms
+    let cur = conn
+    loop {
+        let dec = try {
+            let r = decode_packet(cur.rx)?
+            Result<DecodeResult, neakasa.Error>.Ok(r)
+        } catch {
+            e => Result<DecodeResult, neakasa.Error>.Err(e),
+        }
+        match dec {
+            .Ok(.Ready { packet, consumed }) => {
+                consume_prefix(mut cur.rx, consumed)
+                return (cur, .Some(packet))
+            },
+            .Ok(.Incomplete) => {},
+            .Err(e) => {
+                close_live_conn(move cur)
+                fail e
+            },
+        }
+        if neakasa.auth.now_ms() >= deadline {
+            return (cur, .None)
+        }
+        let chunk = std.bytes.Bytes.new()
+        let LiveConn { stream, rx, next_pid, queued } = cur
+        let (next_s, flow) = stream.read(mut chunk)
+        match flow {
+            .Moved { .. } => {
+                let bytes = chunk.view_of()
+                for i in 0..bytes.len() {
+                    rx.push(bytes[i])
+                }
+                cur = LiveConn { stream: next_s, rx, next_pid, queued }
+            },
+            .Blocked => {
+                std.sys.Clock.sleep(std.time.millis(10))
+                cur = LiveConn { stream: next_s, rx, next_pid, queued }
+            },
+            .Ended => {
+                next_s.close()
+                fail neakasa.Error.Transport
+            },
+            .Failed { .. } => {
+                next_s.close()
+                fail neakasa.Error.Mqtt
+            },
+        }
+    }
+}
+
+priv linear struct LiveRegistry {
+    slots: Vec<Option<LiveConn>>
+}
+
+priv fn release_live_registry(move state: Shared<Mutex<LiveRegistry>>) needs { std.sys.Net } {
+    Shared.release_mutex_with(move state) { move reg =>
+        let LiveRegistry { slots } = reg
+        Vec.drain_with(move slots) { move slot =>
+            match slot {
+                .Some(c) => close_live_conn(move c),
+                .None => {},
+            }
+        }
+    }
+}
+
+priv fn take_slot(mut reg: LiveRegistry, handle: u64) -> Option<LiveConn> {
+    if handle == 0 || handle > reg.slots.len() {
+        return .None
+    }
+    let idx = handle - 1
+    std.mem.replace(mut reg.slots[idx], .None)
+}
+
+priv fn put_slot(mut reg: LiveRegistry, handle: u64, move conn: LiveConn) needs { std.sys.Net } {
+    if handle == 0 || handle > reg.slots.len() {
+        close_live_conn(move conn)
+        return
+    }
+    let idx = handle - 1
+    let prev = std.mem.replace(mut reg.slots[idx], .Some(move conn))
+    match prev {
+        .Some(old) => close_live_conn(move old),
+        .None => {},
+    }
+}
+
+pub layer MqttSession.Live: MqttSession needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } {
+    let state: Shared<Mutex<LiveRegistry>> = Shared.new_mutex(move LiveRegistry {
+        slots: Vec.new_linear<Option<LiveConn>>(),
+    })
+    defer release_live_registry(move state)
+
+    fn open(cfg: ConnectConfig) -> u64 fails { neakasa.Error } {
+        let roots = build_trust_store(cfg.ca_certs)?
+        let server_name = try {
+            tls.ServerName.parse(cfg.host)?
+        } catch {
+            _ => fail neakasa.Error.InvalidInput { detail: "invalid broker host" },
+        }
+        let addr = resolve_addr(cfg.host, cfg.port)?
+        let timeout_ts = std.os.Timespec {
+            sec: (cfg.timeout_ms / 1000).to_i64(),
+            nsec: ((cfg.timeout_ms % 1000) * 1_000_000).to_i64(),
+        }
+        let seed = random_seed32()?
+        let connect_pkt = encode_connect(cfg.client_id, cfg.username, cfg.password, 60, true)?
+        let fd = try {
+            std.sys.Net.connect(addr, .Some(timeout_ts))?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => fail neakasa.Error.Timeout,
+            std.sys.IoError { .. } => fail neakasa.Error.Mqtt,
+        }
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                fail neakasa.Error.Mqtt
+            },
+        }
+        let tls_cfg = tls.ClientConfig {
+            server_name,
+            roots,
+        }
+        let now_ts = std.sys.Clock.wall()
+        let hs = tls.io.Handshake.client(move tls_cfg, move fd, seed, now_ts, neakasa.auth.now_ms(), cfg.timeout_ms)
+        let stream = loop (cur: tls.io.Handshake = hs) {
+            let driven = try {
+                cur.drive(neakasa.auth.now_ms())?
+            } catch {
+                tls.io.HandshakeError.Timeout => fail neakasa.Error.Timeout,
+                _ => fail neakasa.Error.Mqtt,
+            }
+            match driven {
+                .Open { stream: s } => break s,
+                .Waiting { hs: next_hs } => {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue(next_hs)
+                },
+            }
+        }
+        let s2 = tls_write_all(move stream, connect_pkt)?
+        let conn = LiveConn { stream: s2, rx: [], next_pid: 1, queued: [] }
+        let (conn2, maybe_ack) = read_next_packet(move conn, cfg.timeout_ms)?
+        match maybe_ack {
+            .Some(.ConnAck { return_code: 0, .. }) => {},
+            .None => {
+                close_live_conn(move conn2)
+                fail neakasa.Error.Timeout
+            },
+            _ => {
+                close_live_conn(move conn2)
+                fail neakasa.Error.Mqtt
+            },
+        }
+        state.with_mutex { mut reg =>
+            Vec.push_linear(mut reg.slots, .Some(move conn2))
+            reg.slots.len()
+        }
+    }
+
+    fn subscribe(handle: u64, topic: str, qos: u8) fails { neakasa.Error } {
+        let q = validate_qos(qos)?
+        let taken = state.with_mutex { mut reg => take_slot(mut reg, handle) }
+        let conn = match taken {
+            .Some(c) => c,
+            .None => fail neakasa.Error.Transport,
+        }
+        let LiveConn { stream, rx, next_pid, queued } = conn
+        let pid = next_pid
+        let updated_pid = if pid == 65_535 { 1u16 } else { pid + 1 }
+        let pkt = try {
+            encode_subscribe(pid, topic, q)?
+        } catch {
+            e => {
+                stream.close()
+                fail e
+            },
+        }
+        let s2 = tls_write_all(move stream, pkt)?
+        let cur = LiveConn { stream: s2, rx, next_pid: updated_pid, queued }
+        loop {
+            let (next_c, maybe_pkt) = read_next_packet(move cur, 20_000)?
+            cur = next_c
+            match maybe_pkt {
+                .Some(.SubAck { return_codes, .. }) => {
+                    for rc in return_codes {
+                        if rc == 0x80 {
+                            close_live_conn(move cur)
+                            fail neakasa.Error.Mqtt
+                        }
+                    }
+                    state.with_mutex { mut reg => put_slot(mut reg, handle, move cur) }
+                    return
+                },
+                .Some(.Publish { topic: pt, packet_id, qos: pq, payload }) => {
+                    let LiveConn { stream: ps, rx: prx, next_pid: ppid, queued: pqd } = cur
+                    let next_s = if pq == 1 {
+                        if packet_id is .Some(ack_id) {
+                            tls_write_all(move ps, encode_puback(ack_id))?
+                        } else {
+                            ps
+                        }
+                    } else {
+                        ps
+                    }
+                    pqd.push((pt, payload))
+                    cur = LiveConn { stream: next_s, rx: prx, next_pid: ppid, queued: pqd }
+                },
+                .None => {
+                    close_live_conn(move cur)
+                    fail neakasa.Error.Timeout
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn publish(handle: u64, topic: str, payload: Vec<u8>, qos: u8) fails { neakasa.Error } {
+        let q = validate_qos(qos)?
+        let taken = state.with_mutex { mut reg => take_slot(mut reg, handle) }
+        let conn = match taken {
+            .Some(c) => c,
+            .None => fail neakasa.Error.Transport,
+        }
+        let LiveConn { stream, rx, next_pid, queued } = conn
+        let pid = next_pid
+        let updated_pid = if pid == 65_535 { 1u16 } else { pid + 1 }
+        let pkt = try {
+            encode_publish(topic, payload, q, pid)?
+        } catch {
+            e => {
+                stream.close()
+                fail e
+            },
+        }
+        let s2 = tls_write_all(move stream, pkt)?
+        let updated = LiveConn { stream: s2, rx, next_pid: updated_pid, queued }
+        state.with_mutex { mut reg => put_slot(mut reg, handle, move updated) }
+    }
+
+    fn poll_message(handle: u64, timeout_ms: u64) -> PollOutcome fails { neakasa.Error } {
+        let taken = state.with_mutex { mut reg => take_slot(mut reg, handle) }
+        let conn = match taken {
+            .Some(c) => c,
+            .None => return .Closed,
+        }
+        if !conn.queued.is_empty() {
+            let LiveConn { stream, rx, next_pid, queued } = conn
+            let first = queued[0].clone()
+            let rest: Vec<(str, Vec<u8>)> = []
+            for i in 1..queued.len() {
+                rest.push(queued[i].clone())
+            }
+            let updated = LiveConn { stream, rx, next_pid, queued: rest }
+            state.with_mutex { mut reg => put_slot(mut reg, handle, move updated) }
+            return .Message { topic: first.0, payload: first.1 }
+        }
+        let cur = conn
+        let deadline = neakasa.auth.now_ms() + timeout_ms
+        loop {
+            let now = neakasa.auth.now_ms()
+            if now >= deadline {
+                state.with_mutex { mut reg => put_slot(mut reg, handle, move cur) }
+                return .TimedOut
+            }
+            let remaining = deadline - now
+            let (next_c, maybe_pkt) = read_next_packet(move cur, remaining)?
+            cur = next_c
+            match maybe_pkt {
+                .Some(.Publish { topic, packet_id, qos, payload }) => {
+                    let LiveConn { stream: ps, rx: prx, next_pid: ppid, queued: pqd } = cur
+                    let next_s = if qos == 1 {
+                        if packet_id is .Some(ack_id) {
+                            tls_write_all(move ps, encode_puback(ack_id))?
+                        } else {
+                            ps
+                        }
+                    } else {
+                        ps
+                    }
+                    let updated = LiveConn { stream: next_s, rx: prx, next_pid: ppid, queued: pqd }
+                    state.with_mutex { mut reg => put_slot(mut reg, handle, move updated) }
+                    return .Message { topic, payload }
+                },
+                .None => {
+                    state.with_mutex { mut reg => put_slot(mut reg, handle, move cur) }
+                    return .TimedOut
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn close(handle: u64) {
+        let taken = state.with_mutex { mut reg => take_slot(mut reg, handle) }
+        match taken {
+            .Some(conn) => {
+                let LiveConn { stream, .. } = conn
+                let _ = try {
+                    let s = tls_write_all(move stream, encode_disconnect())?
+                    s.close()
+                } catch {
+                    _ => (),
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+pub struct MqttTransport {
+    pub topic_prefix: str
+    pub username: str
+    pub connect_cfg: ConnectConfig
+    priv handle: Option<u64> = .None
+    priv buffered: Vec<(str, Vec<u8>)> = []
+}
+
+pub fn MqttTransport.new(pk: str, dn: str, cfg: ConnectConfig) -> MqttTransport {
+    MqttTransport {
+        topic_prefix: "/sys/$pk/$dn",
+        username: cfg.username.clone(),
+        connect_cfg: cfg.clone(),
+    }
+}
+
+pub fn MqttTransport.is_connected(t: MqttTransport) -> bool {
+    t.handle.is_some()
+}
+
+pub fn MqttTransport.connect(mut t: MqttTransport) needs { MqttSession } fails { neakasa.Error } {
+    if t.is_connected() {
+        return
+    }
+    let h = MqttSession.open(t.connect_cfg)?
+    t.handle = .Some(h)
+}
+
+pub fn MqttTransport.subscribe(t: MqttTransport, topic: str, qos: u8) needs { MqttSession } fails { neakasa.Error } {
+    let .Some(h) = t.handle else {
+        fail neakasa.Error.Transport
+    }
+    MqttSession.subscribe(h, topic, qos)?
+}
+
+pub fn MqttTransport.publish(t: MqttTransport, topic: str, payload: Vec<u8>, qos: u8) needs { MqttSession } fails { neakasa.Error } {
+    let .Some(h) = t.handle else {
+        fail neakasa.Error.Transport
+    }
+    MqttSession.publish(h, topic, payload, qos)?
+}
+
+pub fn MqttTransport.bind_account(
+    mut t: MqttTransport,
+    token: str,
+    timeout_ms: u64,
+) needs { MqttSession, std.sys.Clock, std.sys.Random } fails { neakasa.Error } {
+    let .Some(h) = t.handle else {
+        fail neakasa.Error.Transport
+    }
+    let id = neakasa.auth.uuid_v4_simple()?
+    let sys = std.json.object()
+    sys.push("version", neakasa.json.str_val("1.0"))
+    sys.push("time", neakasa.json.str_val("${neakasa.auth.now_ms()}"))
+    let req = std.json.object()
+    req.push("clientId", neakasa.json.str_val(t.username))
+    let params = std.json.object()
+    params.push("iotToken", neakasa.json.str_val(token))
+    let body = std.json.object()
+    body.push("id", neakasa.json.str_val(id))
+    body.push("system", sys.finish())
+    body.push("request", req.finish())
+    body.push("params", params.finish())
+    let payload = std.bytes.of_str(body.finish().encode())
+    let topic = "${t.topic_prefix}/app/up/account/bind"
+    MqttSession.publish(h, topic, payload, 1)?
+    let deadline = neakasa.auth.now_ms() + timeout_ms
+    loop {
+        let now = neakasa.auth.now_ms()
+        if now >= deadline {
+            fail neakasa.Error.Timeout
+        }
+        let rem = deadline - now
+        match MqttSession.poll_message(h, rem)? {
+            .Message { topic: msg_topic, payload: msg_payload } => {
+                let parsed = try {
+                    std.json.Value.parse_bytes(msg_payload)?
+                } catch {
+                    std.json.Bad { .. } => std.json.Value.Null,
+                }
+                if parsed.is_object() {
+                    if neakasa.json.field(parsed, "id").as_str() is .Some(reply_id) {
+                        if reply_id == id {
+                            let _ = neakasa.unwrap_iot(parsed)?
+                            return
+                        }
+                    }
+                }
+                t.buffered.push((msg_topic, msg_payload))
+            },
+            .TimedOut => fail neakasa.Error.Timeout,
+            .Closed => fail neakasa.Error.Transport,
+        }
+    }
+}
+
+pub fn MqttTransport.next_message(mut t: MqttTransport, timeout_ms: u64) -> PollOutcome needs { MqttSession } fails { neakasa.Error } {
+    if !t.buffered.is_empty() {
+        let first = t.buffered[0].clone()
+        let rest: Vec<(str, Vec<u8>)> = []
+        for i in 1..t.buffered.len() {
+            rest.push(t.buffered[i].clone())
+        }
+        t.buffered = rest
+        return .Message { topic: first.0, payload: first.1 }
+    }
+    let .Some(h) = t.handle else {
+        return .Closed
+    }
+    MqttSession.poll_message(h, timeout_ms)?
+}
+
+pub fn MqttTransport.disconnect(mut t: MqttTransport) needs { MqttSession } {
+    if t.handle is .Some(h) {
+        t.handle = .None
+        MqttSession.close(h)
+    }
+    t.buffered.clear()
+}

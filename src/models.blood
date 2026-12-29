@@ -1,0 +1,702 @@
+namespace neakasa
+
+@derive(Copy, Eq, Show)
+pub enum Region {
+    Us
+    Eu
+    Ap
+}
+
+pub fn Region.web_url(r: Region) -> str {
+    match r {
+        .Us => "https://usapi.neakasapet.com/api",
+        .Eu => "https://euapi.neakasa.com/api",
+        .Ap => "https://ap.neakasa.com/api",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeviceRole {
+    Owner
+    Shared
+}
+
+pub fn DeviceRole.from_i64(n: i64) -> DeviceRole {
+    match n {
+        1 => .Owner,
+        _ => .Shared,
+    }
+}
+
+pub fn DeviceRole.to_i64(r: DeviceRole) -> i64 {
+    match r {
+        .Owner => 1,
+        .Shared => 2,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CatGender {
+    Unknown
+    Male
+    Female
+}
+
+pub fn CatGender.from_i64(n: i64) -> CatGender {
+    match n {
+        1 => .Male,
+        2 => .Female,
+        _ => .Unknown,
+    }
+}
+
+pub fn CatGender.to_i64(g: CatGender) -> i64 {
+    match g {
+        .Unknown => 0,
+        .Male => 1,
+        .Female => 2,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordType {
+    CatVisit
+    CleanCycle
+    Other
+}
+
+pub fn RecordType.from_i64(n: i64) -> RecordType {
+    match n {
+        1 => .CatVisit,
+        2 => .CleanCycle,
+        _ => .Other,
+    }
+}
+
+pub fn RecordType.to_i64(r: RecordType) -> i64 {
+    match r {
+        .CatVisit => 1,
+        .CleanCycle => 2,
+        .Other => 3,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OperatingState {
+    Unknown
+    Idle
+    Restoring
+    Cleaning
+    Leveling
+    CatAppears
+}
+
+pub fn OperatingState.from_i64(n: i64) -> OperatingState {
+    match n {
+        -1 => .Unknown,
+        0 => .Idle,
+        1 => .Restoring,
+        2 => .Cleaning,
+        3 => .Leveling,
+        5 => .CatAppears,
+        _ => .Unknown,
+    }
+}
+
+pub fn OperatingState.to_i64(s: OperatingState) -> i64 {
+    match s {
+        .Unknown => -1,
+        .Idle => 0,
+        .Restoring => 1,
+        .Cleaning => 2,
+        .Leveling => 3,
+        .CatAppears => 5,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WeightUnit {
+    Kg
+    Lb
+}
+
+pub fn WeightUnit.as_str(u: WeightUnit) -> str {
+    match u {
+        .Kg => "kg",
+        .Lb => "lb",
+    }
+}
+
+pub fn WeightUnit.from_str(s: str) -> Option<WeightUnit> {
+    match s {
+        "kg" => .Some(.Kg),
+        "lb" => .Some(.Lb),
+        _ => .None,
+    }
+}
+
+/// Contains authentication material; Show is intentionally redacted.
+@derive(Eq)
+pub struct UserInfo {
+    pub user_id: i64 = 0
+    pub user_name: str = ""
+    pub ali_user_id: i64 = 0
+    pub ali_authentication_token: str = ""
+}
+
+impl std.Show for UserInfo {
+    fn show(_u: UserInfo, mut s: str) {
+        s.push("UserInfo([redacted])")
+    }
+}
+
+pub fn UserInfo.from_api(v: std.json.Value) -> UserInfo {
+    UserInfo {
+        user_id: neakasa.json.val_int(neakasa.json.field(v, "userId")),
+        user_name: neakasa.json.val_str(neakasa.json.field(v, "userName")),
+        ali_user_id: neakasa.json.val_int(neakasa.json.field(v, "aliUserId")),
+        ali_authentication_token: neakasa.json.val_str(neakasa.json.field(v, "aliAuthenticationToken")),
+    }
+}
+
+pub fn UserInfo.to_json(u: UserInfo) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("user_id", neakasa.json.i64_val(u.user_id))
+    ob.push("user_name", neakasa.json.str_val(u.user_name))
+    ob.push("ali_user_id", neakasa.json.i64_val(u.ali_user_id))
+    ob.push("ali_authentication_token", neakasa.json.str_val(u.ali_authentication_token))
+    ob.finish()
+}
+
+pub fn UserInfo.from_json(v: std.json.Value) -> UserInfo fails { Error } {
+    if !v.is_object() {
+        fail Error.InvalidResponse
+    }
+    UserInfo {
+        user_id: neakasa.json.val_int(neakasa.json.field(v, "user_id")),
+        user_name: neakasa.json.val_str(neakasa.json.field(v, "user_name")),
+        ali_user_id: neakasa.json.val_int(neakasa.json.field(v, "ali_user_id")),
+        ali_authentication_token: neakasa.json.val_str(neakasa.json.field(v, "ali_authentication_token")),
+    }
+}
+
+/// Contains authentication material; Show is intentionally redacted.
+@derive(Eq)
+pub struct LoginResult {
+    pub user_id: str = ""
+    pub user_token: str = ""
+    pub aes_key: str = ""
+    pub aes_iv: str = ""
+    pub user_info: UserInfo = UserInfo {}
+    pub issued_at: f64 = 0.0
+    pub iot_token: str = ""
+    pub iot_host: str = neakasa.constants.US_GATEWAY
+}
+
+impl std.Show for LoginResult {
+    fn show(_r: LoginResult, mut s: str) {
+        s.push("LoginResult([redacted])")
+    }
+}
+
+pub fn LoginResult.parse_login_token(token: str) -> [str; 4] fails { Error } {
+    let plain = if token.is_empty() {
+        ""
+    } else {
+        neakasa.auth.decrypt_login_token(token)?
+    }
+    let parts = plain.split("@")
+    let p0 = if parts.len() > 0 { parts[0].clone() } else { "" }
+    let p1 = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let p2 = if parts.len() > 2 { parts[2].clone() } else { "" }
+    let p3 = if parts.len() > 3 { parts[3].clone() } else { "" }
+    [p0, p1, p2, p3]
+}
+
+pub fn LoginResult.from_api(v: std.json.Value) -> LoginResult needs { std.sys.Clock } fails { Error } {
+    let token_str = neakasa.json.val_str(neakasa.json.field(v, "loginToken"))
+    let parts = LoginResult.parse_login_token(token_str)?
+    let user_info = UserInfo.from_api(neakasa.json.field(v, "userInfo"))
+    let user_id = if user_info.ali_user_id != 0 {
+        "${user_info.ali_user_id}"
+    } else {
+        parts[1].clone()
+    }
+    LoginResult {
+        user_id,
+        user_token: parts[0].clone(),
+        aes_key: parts[2].clone(),
+        aes_iv: parts[3].clone(),
+        user_info,
+        issued_at: neakasa.auth.now_ms().to_f64() / 1000.0,
+        iot_token: "",
+        iot_host: neakasa.constants.US_GATEWAY,
+    }
+}
+
+pub fn LoginResult.with_iot_session(r: LoginResult, token: str, host: str) -> LoginResult {
+    LoginResult {
+        user_id: r.user_id.clone(),
+        user_token: r.user_token.clone(),
+        aes_key: r.aes_key.clone(),
+        aes_iv: r.aes_iv.clone(),
+        user_info: r.user_info.clone(),
+        issued_at: r.issued_at,
+        iot_token: token.clone(),
+        iot_host: host.clone(),
+    }
+}
+
+pub fn LoginResult.age_seconds(r: LoginResult) -> f64 needs { std.sys.Clock } {
+    r.age_seconds_at(neakasa.auth.now_ms().to_f64() / 1000.0)
+}
+
+pub fn LoginResult.age_seconds_at(r: LoginResult, now: f64) -> f64 {
+    now - r.issued_at
+}
+
+pub fn LoginResult.to_json(r: LoginResult) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("user_id", neakasa.json.str_val(r.user_id))
+    ob.push("user_token", neakasa.json.str_val(r.user_token))
+    ob.push("aes_key", neakasa.json.str_val(r.aes_key))
+    ob.push("aes_iv", neakasa.json.str_val(r.aes_iv))
+    ob.push("user_info", r.user_info.to_json())
+    ob.push("issued_at", neakasa.json.f64_val(r.issued_at))
+    ob.push("iot_token", neakasa.json.str_val(r.iot_token))
+    ob.push("iot_host", neakasa.json.str_val(r.iot_host))
+    ob.finish()
+}
+
+pub fn LoginResult.from_json(v: std.json.Value) -> LoginResult fails { Error } {
+    if !v.is_object() {
+        fail Error.InvalidResponse
+    }
+    let user_id = match v.get_view("user_id") {
+        .Some(f) => match f.as_str() {
+            .Some(s) => s,
+            .None => fail Error.InvalidResponse,
+        },
+        .None => fail Error.InvalidResponse,
+    }
+    let user_token = match v.get_view("user_token") {
+        .Some(f) => match f.as_str() {
+            .Some(s) => s,
+            .None => fail Error.InvalidResponse,
+        },
+        .None => fail Error.InvalidResponse,
+    }
+    let aes_key = match v.get_view("aes_key") {
+        .Some(f) => match f.as_str() {
+            .Some(s) => s,
+            .None => fail Error.InvalidResponse,
+        },
+        .None => fail Error.InvalidResponse,
+    }
+    let aes_iv = match v.get_view("aes_iv") {
+        .Some(f) => match f.as_str() {
+            .Some(s) => s,
+            .None => fail Error.InvalidResponse,
+        },
+        .None => fail Error.InvalidResponse,
+    }
+    let user_info = UserInfo.from_json(neakasa.json.field(v, "user_info"))?
+    let issued_at = neakasa.json.val_float(neakasa.json.field(v, "issued_at"))
+    let iot_token = match v.get_view("iot_token") {
+        .Some(f) => f.as_str() ?? "",
+        .None => "",
+    }
+    let iot_host = match v.get_view("iot_host") {
+        .Some(f) => f.as_str() ?? neakasa.constants.US_GATEWAY,
+        .None => neakasa.constants.US_GATEWAY,
+    }
+    LoginResult {
+        user_id,
+        user_token,
+        aes_key,
+        aes_iv,
+        user_info,
+        issued_at,
+        iot_token,
+        iot_host,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Device {
+    pub iot_id: str = ""
+    pub product_key: str = ""
+    pub product_name: str = ""
+    pub device_name: str = ""
+    pub category_key: str = ""
+    pub category_name: str = ""
+    pub net_type: str = ""
+    pub role: DeviceRole = .Shared
+    pub status: i64 = 0
+    pub bind_time: i64 = 0
+}
+
+pub fn Device.from_api(v: std.json.Value) -> Device {
+    Device {
+        iot_id: neakasa.json.val_str(neakasa.json.field(v, "iotId")),
+        product_key: neakasa.json.val_str(neakasa.json.field(v, "productKey")),
+        product_name: neakasa.json.val_str(neakasa.json.field(v, "productName")),
+        device_name: neakasa.json.val_str(neakasa.json.field(v, "deviceName")),
+        category_key: neakasa.json.val_str(neakasa.json.field(v, "categoryKey")),
+        category_name: neakasa.json.val_str(neakasa.json.field(v, "categoryName")),
+        net_type: neakasa.json.val_str(neakasa.json.field(v, "netType")),
+        role: if neakasa.json.val_int(neakasa.json.field(v, "owned")) == 1 {
+            DeviceRole.Owner
+        } else {
+            DeviceRole.Shared
+        },
+        status: neakasa.json.val_int(neakasa.json.field(v, "status")),
+        bind_time: neakasa.json.val_int(neakasa.json.field(v, "bindTime")),
+    }
+}
+
+pub fn Device.list_from_response(v: std.json.Value) -> Vec<Device> {
+    let out: Vec<Device> = []
+    for entry in neakasa.json.object_list(neakasa.json.field(v, "data")) {
+        out.push(Device.from_api(entry))
+    }
+    out
+}
+
+pub fn Device.to_json(d: Device) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("iot_id", neakasa.json.str_val(d.iot_id))
+    ob.push("product_key", neakasa.json.str_val(d.product_key))
+    ob.push("product_name", neakasa.json.str_val(d.product_name))
+    ob.push("device_name", neakasa.json.str_val(d.device_name))
+    ob.push("category_key", neakasa.json.str_val(d.category_key))
+    ob.push("category_name", neakasa.json.str_val(d.category_name))
+    ob.push("net_type", neakasa.json.str_val(d.net_type))
+    ob.push("role", neakasa.json.i64_val(d.role.to_i64()))
+    ob.push("status", neakasa.json.i64_val(d.status))
+    ob.push("bind_time", neakasa.json.i64_val(d.bind_time))
+    ob.finish()
+}
+
+@derive(Eq, Show)
+pub struct Cat {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub weight: f64 = 0.0
+    pub unit: str = ""
+    pub avatar: str = ""
+    pub birthday: str = ""
+    pub variety: i64 = -1
+    pub gender: CatGender = .Unknown
+    pub sterilization: i64 = 0
+    pub enabled: i64 = 0
+    pub path: str = ""
+}
+
+pub fn Cat.from_api(v: std.json.Value) -> Cat {
+    let variety_val = neakasa.json.field(v, "variety")
+    let variety = if variety_val.is_null() { -1 } else { neakasa.json.val_int(variety_val) }
+    Cat {
+        id: neakasa.json.val_int(neakasa.json.field(v, "id")),
+        name: neakasa.json.val_str(neakasa.json.field(v, "name")),
+        weight: neakasa.json.val_float(neakasa.json.field(v, "weight")),
+        unit: neakasa.json.val_str(neakasa.json.field(v, "unit")),
+        avatar: neakasa.json.val_str(neakasa.json.field(v, "avatar")),
+        birthday: neakasa.json.val_str(neakasa.json.field(v, "birthday")),
+        variety,
+        gender: CatGender.from_i64(neakasa.json.val_int(neakasa.json.field(v, "gender"))),
+        sterilization: neakasa.json.val_int(neakasa.json.field(v, "sterilization")),
+        enabled: neakasa.json.val_int(neakasa.json.field(v, "enabled")),
+        path: neakasa.json.val_str(neakasa.json.field(v, "path")),
+    }
+}
+
+pub fn Cat.list_from_response(v: std.json.Value) -> Vec<Cat> {
+    let out: Vec<Cat> = []
+    for entry in neakasa.json.object_list(v) {
+        out.push(Cat.from_api(entry))
+    }
+    out
+}
+
+pub fn Cat.is_sterilized(c: Cat) -> bool {
+    c.sterilization == 1
+}
+
+pub fn Cat.is_enabled(c: Cat) -> bool {
+    c.enabled == 1
+}
+
+pub fn Cat.to_json(c: Cat) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("id", neakasa.json.i64_val(c.id))
+    ob.push("name", neakasa.json.str_val(c.name))
+    ob.push("weight", neakasa.json.f64_val(c.weight))
+    ob.push("unit", neakasa.json.str_val(c.unit))
+    ob.push("avatar", neakasa.json.str_val(c.avatar))
+    ob.push("birthday", neakasa.json.str_val(c.birthday))
+    ob.push("variety", neakasa.json.i64_val(c.variety))
+    ob.push("gender", neakasa.json.i64_val(c.gender.to_i64()))
+    ob.push("sterilization", neakasa.json.i64_val(c.sterilization))
+    ob.push("enabled", neakasa.json.i64_val(c.enabled))
+    ob.push("path", neakasa.json.str_val(c.path))
+    ob.finish()
+}
+
+@derive(Eq, Show)
+pub struct ToiletRecord {
+    pub record_id: i64 = 0
+    pub record_type: RecordType = .Other
+    pub cat_id: i64 = 0
+    pub start_time: i64 = 0
+    pub end_time: i64 = 0
+    pub weight: f64 = 0.0
+    pub unit: str = ""
+    pub way: i64 = 0
+}
+
+pub fn ToiletRecord.from_api(v: std.json.Value) -> ToiletRecord {
+    ToiletRecord {
+        record_id: neakasa.json.val_int(neakasa.json.field(v, "record_id")),
+        record_type: RecordType.from_i64(neakasa.json.val_int(neakasa.json.field(v, "type"))),
+        cat_id: neakasa.json.val_int(neakasa.json.field(v, "cat_id")),
+        start_time: neakasa.json.val_int(neakasa.json.field(v, "start_time")),
+        end_time: neakasa.json.val_int(neakasa.json.field(v, "end_time")),
+        weight: neakasa.json.val_float(neakasa.json.field(v, "weight")),
+        unit: neakasa.json.val_str(neakasa.json.field(v, "unit")),
+        way: neakasa.json.val_int(neakasa.json.field(v, "way")),
+    }
+}
+
+pub fn ToiletRecord.list_from_response(v: std.json.Value) -> Vec<ToiletRecord> {
+    let out: Vec<ToiletRecord> = []
+    for entry in neakasa.json.object_list(neakasa.json.field(v, "record_list")) {
+        out.push(ToiletRecord.from_api(entry))
+    }
+    out
+}
+
+pub fn ToiletRecord.duration_seconds(r: ToiletRecord) -> i64 {
+    r.end_time - r.start_time
+}
+
+pub fn ToiletRecord.to_json(r: ToiletRecord) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("record_id", neakasa.json.i64_val(r.record_id))
+    ob.push("record_type", neakasa.json.i64_val(r.record_type.to_i64()))
+    ob.push("cat_id", neakasa.json.i64_val(r.cat_id))
+    ob.push("start_time", neakasa.json.i64_val(r.start_time))
+    ob.push("end_time", neakasa.json.i64_val(r.end_time))
+    ob.push("weight", neakasa.json.f64_val(r.weight))
+    ob.push("unit", neakasa.json.str_val(r.unit))
+    ob.push("way", neakasa.json.i64_val(r.way))
+    ob.finish()
+}
+
+@derive(Eq, Show)
+pub struct DailyStatistics {
+    pub date: str = ""
+    pub num: i64 = 0
+    pub weight: f64 = 0.0
+    pub unit: str = ""
+    pub toilet_total_second: i64 = 0
+    pub weight_avg: f64 = 0.0
+}
+
+pub fn DailyStatistics.from_api(v: std.json.Value) -> DailyStatistics {
+    DailyStatistics {
+        date: neakasa.json.val_str(neakasa.json.field(v, "date")),
+        num: neakasa.json.val_int(neakasa.json.field(v, "num")),
+        weight: neakasa.json.val_float(neakasa.json.field(v, "weight")),
+        unit: neakasa.json.val_str(neakasa.json.field(v, "unit")),
+        toilet_total_second: neakasa.json.val_int(neakasa.json.field(v, "toilet_total_second")),
+        weight_avg: neakasa.json.val_float(neakasa.json.field(v, "weight_avg")),
+    }
+}
+
+pub fn DailyStatistics.list_from_response(v: std.json.Value) -> Vec<DailyStatistics> {
+    let out: Vec<DailyStatistics> = []
+    for entry in neakasa.json.object_list(v) {
+        out.push(DailyStatistics.from_api(entry))
+    }
+    out
+}
+
+pub fn DailyStatistics.to_json(s: DailyStatistics) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("date", neakasa.json.str_val(s.date))
+    ob.push("num", neakasa.json.i64_val(s.num))
+    ob.push("weight", neakasa.json.f64_val(s.weight))
+    ob.push("unit", neakasa.json.str_val(s.unit))
+    ob.push("toilet_total_second", neakasa.json.i64_val(s.toilet_total_second))
+    ob.push("weight_avg", neakasa.json.f64_val(s.weight_avg))
+    ob.finish()
+}
+
+@derive(Eq, Show)
+pub struct DeviceStatus {
+    pub sand_percent: i64 = 0
+    pub cat_present: bool = false
+    pub cat_stay_seconds: i64 = 0
+    pub needs_cleaning: bool = false
+    pub bucket_full: bool = false
+    pub operating_state: OperatingState = .Unknown
+    pub last_sand_added: str = ""
+    pub cleaning_enabled: bool = false
+    pub auto_level: bool = false
+    pub silent_mode: bool = false
+    pub child_lock: bool = false
+    pub young_cat_mode: bool = false
+    pub last_action: str = ""
+    pub wifi_name: str = ""
+    pub wifi_rssi: i64 = 0
+    pub ip_address: str = ""
+    pub mac_address: str = ""
+    pub firmware_version: str = ""
+    pub hardware_version: str = ""
+    pub updated_at: i64 = 0
+}
+
+priv fn prop_val(v: std.json.Value, key: str) -> std.json.Value {
+    neakasa.json.field(neakasa.json.field(v, key), "value")
+}
+
+pub fn DeviceStatus.from_response(v: std.json.Value) -> DeviceStatus {
+    let sand = prop_val(v, "Sand")
+    let cat_left = prop_val(v, "catLeft")
+    let clean_cfg = prop_val(v, "cleanCfg")
+    let net = prop_val(v, "NetWorkStatus")
+    let ver = prop_val(v, "DeviceVer")
+    DeviceStatus {
+        sand_percent: neakasa.json.val_int(neakasa.json.field(sand, "percent")),
+        cat_present: neakasa.json.val_int(neakasa.json.field(cat_left, "kitten")) == 1,
+        cat_stay_seconds: neakasa.json.val_int(neakasa.json.field(cat_left, "stayTime")),
+        needs_cleaning: neakasa.json.val_int(neakasa.json.field(cat_left, "needClean")) == 1,
+        bucket_full: neakasa.json.val_int(prop_val(v, "room_of_bin")) != 0,
+        operating_state: OperatingState.from_i64(neakasa.json.val_int(prop_val(v, "bucketStatus"))),
+        last_sand_added: neakasa.json.val_str(prop_val(v, "latestAddSandTime")),
+        cleaning_enabled: neakasa.json.val_int(neakasa.json.field(clean_cfg, "active")) == 1,
+        auto_level: neakasa.json.val_int(prop_val(v, "autoLevel")) == 1,
+        silent_mode: neakasa.json.val_int(prop_val(v, "silentMode")) == 1,
+        child_lock: neakasa.json.val_int(prop_val(v, "childLockOnOff")) == 1,
+        young_cat_mode: neakasa.json.val_int(prop_val(v, "youngCatMode")) == 1,
+        last_action: neakasa.json.val_str(prop_val(v, "actionLog")),
+        wifi_name: neakasa.json.val_str(neakasa.json.field(net, "WiFi_Name")),
+        wifi_rssi: neakasa.json.val_int(neakasa.json.field(net, "WiFi_RSSI")),
+        ip_address: neakasa.json.val_str(neakasa.json.field(net, "IP_Addr")),
+        mac_address: neakasa.json.val_str(neakasa.json.field(net, "MAC_Addr")),
+        firmware_version: neakasa.json.val_str(neakasa.json.field(ver, "FW_Version")),
+        hardware_version: neakasa.json.val_str(neakasa.json.field(ver, "HW_Version")),
+        updated_at: neakasa.json.val_int(prop_val(v, "timestamp")),
+    }
+}
+
+pub fn DeviceStatus.to_json(s: DeviceStatus) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("sand_percent", neakasa.json.i64_val(s.sand_percent))
+    ob.push("cat_present", neakasa.json.bool_val(s.cat_present))
+    ob.push("cat_stay_seconds", neakasa.json.i64_val(s.cat_stay_seconds))
+    ob.push("needs_cleaning", neakasa.json.bool_val(s.needs_cleaning))
+    ob.push("bucket_full", neakasa.json.bool_val(s.bucket_full))
+    ob.push("operating_state", neakasa.json.i64_val(s.operating_state.to_i64()))
+    ob.push("last_sand_added", neakasa.json.str_val(s.last_sand_added))
+    ob.push("cleaning_enabled", neakasa.json.bool_val(s.cleaning_enabled))
+    ob.push("auto_level", neakasa.json.bool_val(s.auto_level))
+    ob.push("silent_mode", neakasa.json.bool_val(s.silent_mode))
+    ob.push("child_lock", neakasa.json.bool_val(s.child_lock))
+    ob.push("young_cat_mode", neakasa.json.bool_val(s.young_cat_mode))
+    ob.push("last_action", neakasa.json.str_val(s.last_action))
+    ob.push("wifi_name", neakasa.json.str_val(s.wifi_name))
+    ob.push("wifi_rssi", neakasa.json.i64_val(s.wifi_rssi))
+    ob.push("ip_address", neakasa.json.str_val(s.ip_address))
+    ob.push("mac_address", neakasa.json.str_val(s.mac_address))
+    ob.push("firmware_version", neakasa.json.str_val(s.firmware_version))
+    ob.push("hardware_version", neakasa.json.str_val(s.hardware_version))
+    ob.push("updated_at", neakasa.json.i64_val(s.updated_at))
+    ob.finish()
+}
+
+pub struct StatusUpdate {
+    pub device_name: str
+    pub changes: std.json.Value
+    pub received_at: f64
+}
+
+pub fn StatusUpdate.from_push(body: std.json.Value) -> Option<StatusUpdate> needs { std.sys.Clock } {
+    let params = neakasa.json.field(body, "params")
+    let .Some(device_name) = neakasa.json.field(params, "deviceName").as_str() else {
+        return .None
+    }
+    let items = neakasa.json.field(params, "items")
+    if !items.is_object() {
+        return .None
+    }
+    let changes = std.json.object()
+    for entry in neakasa.json.obj_entries(items) {
+        let key = entry.0
+        let item = entry.1
+        if !item.is_object() {
+            continue
+        }
+        let v = neakasa.json.field(item, "value")
+        let bool_key: Option<str> = match key {
+            "silentMode" => .Some("silent_mode"),
+            "childLockOnOff" => .Some("child_lock"),
+            "autoLevel" => .Some("auto_level"),
+            "youngCatMode" => .Some("young_cat_mode"),
+            _ => .None,
+        }
+        if bool_key is .Some(bk) {
+            changes.push(bk, neakasa.json.bool_val(neakasa.json.eq_i64(v, 1)))
+            continue
+        }
+        match key {
+            "room_of_bin" => {
+                changes.push("bucket_full", neakasa.json.bool_val(!neakasa.json.eq_i64(v, 0)))
+            },
+            "bucketStatus" if neakasa.json.is_int_value(v) => {
+                let state = OperatingState.from_i64(neakasa.json.val_int(v))
+                changes.push("operating_state", neakasa.json.i64_val(state.to_i64()))
+            },
+            "latestAddSandTime" if v.is_str() => {
+                changes.push("last_sand_added", v.clone())
+            },
+            "actionLog" if v.is_str() => {
+                changes.push("last_action", v.clone())
+            },
+            "Sand" if v.is_object() => {
+                let pct = neakasa.json.field(v, "percent")
+                if neakasa.json.is_int_value(pct) {
+                    changes.push("sand_percent", pct)
+                }
+            },
+            "catLeft" if v.is_object() => {
+                changes.push("cat_present", neakasa.json.bool_val(neakasa.json.eq_i64(neakasa.json.field(v, "kitten"), 1)))
+                changes.push("needs_cleaning", neakasa.json.bool_val(neakasa.json.eq_i64(neakasa.json.field(v, "needClean"), 1)))
+                let stay = neakasa.json.field(v, "stayTime")
+                if neakasa.json.is_int_value(stay) {
+                    changes.push("cat_stay_seconds", stay)
+                }
+            },
+            "cleanCfg" if v.is_object() => {
+                changes.push("cleaning_enabled", neakasa.json.bool_val(neakasa.json.eq_i64(neakasa.json.field(v, "active"), 1)))
+            },
+            _ => {
+                changes.push(key.clone(), v.clone())
+            },
+        }
+    }
+    .Some(StatusUpdate {
+        device_name,
+        changes: changes.finish(),
+        received_at: neakasa.auth.now_ms().to_f64() / 1000.0,
+    })
+}
+
+pub fn StatusUpdate.to_json(u: StatusUpdate) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("device_name", neakasa.json.str_val(u.device_name))
+    ob.push("changes", u.changes.clone())
+    ob.push("received_at", neakasa.json.f64_val(u.received_at))
+    ob.finish()
+}

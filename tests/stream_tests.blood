@@ -1,0 +1,203 @@
+// MQTT 3.1.1 wire codec and StatusStream lifecycle/reconnect tests.
+namespace neakasa.stream_tests
+
+test "mqtt codec roundtrips publish packets and handles multibyte lengths" {
+    let conn = neakasa.mqtt.encode_connect("cid-1", "user&pk", "PASS", 60, true)?
+    assert conn[0] == 0x10
+
+    let sub = neakasa.mqtt.encode_subscribe(7, "/sys/pk/dn/app/down/#", 1)?
+    assert sub[0] == 0x82
+
+    let bad_qos = try {
+        let _ = neakasa.mqtt.encode_subscribe(1, "t", 3)?
+        false
+    } catch {
+        neakasa.Error.InvalidInput { .. } => true,
+        _ => false,
+    }
+    assert bad_qos
+
+    // Build a >128 byte payload to exercise multi-byte Remaining Length encoding.
+    let big_payload = ""
+    for _ in 0..200 {
+        big_payload.push("x")
+    }
+    let pub_pkt = neakasa.mqtt.encode_publish("/sys/pk/dn/thing/properties", std.bytes.of_str(big_payload), 1, 42)?
+    match neakasa.mqtt.decode_packet(pub_pkt)? {
+        .Ready { packet: .Publish { topic, packet_id, qos, payload }, consumed } => {
+            assert topic == "/sys/pk/dn/thing/properties"
+            assert packet_id == .Some(42u16)
+            assert qos == 1
+            assert payload.len() == 200
+            assert consumed == pub_pkt.len()
+        },
+        _ => assert false,
+    }
+
+    // Truncated packet returns Incomplete.
+    match neakasa.mqtt.decode_packet(pub_pkt[0..10])? {
+        .Incomplete => {},
+        _ => assert false,
+    }
+
+    // CONNACK, SUBACK, PUBACK, PINGRESP
+    match neakasa.mqtt.decode_packet([0x20, 0x02, 0x00, 0x00])? {
+        .Ready { packet: .ConnAck { session_present: false, return_code: 0 }, consumed: 4 } => {},
+        _ => assert false,
+    }
+    match neakasa.mqtt.decode_packet([0x90, 0x03, 0x00, 0x07, 0x01])? {
+        .Ready { packet: .SubAck { packet_id: 7, return_codes }, consumed: 5 } => {
+            assert return_codes.len() == 1
+            assert return_codes[0] == 1
+        },
+        _ => assert false,
+    }
+    match neakasa.mqtt.decode_packet(neakasa.mqtt.encode_puback(42))? {
+        .Ready { packet: .PubAck { packet_id: 42 }, consumed: 4 } => {},
+        _ => assert false,
+    }
+    match neakasa.mqtt.decode_packet([0xd0, 0x00])? {
+        .Ready { packet: .PingResp, consumed: 2 } => {},
+        _ => assert false,
+    }
+}
+
+priv struct MockBrokerState {
+    opens: u64 = 0
+    subscribes: Vec<str> = []
+    incoming: Vec<neakasa.mqtt.PollOutcome> = []
+    auto_reply_bind: bool = true
+}
+
+priv layer MockMqtt(state: Shared<Mutex<MockBrokerState>>): neakasa.mqtt.MqttSession {
+    fn open(_cfg: neakasa.mqtt.ConnectConfig) -> u64 fails { neakasa.Error } {
+        state.with_mutex { mut s =>
+            s.opens += 1
+            s.opens
+        }
+    }
+
+    fn subscribe(_handle: u64, topic: str, qos: u8) fails { neakasa.Error } {
+        let _ = neakasa.mqtt.validate_qos(qos)?
+        state.with_mutex { mut s =>
+            s.subscribes.push(topic.clone())
+        }
+    }
+
+    fn publish(_handle: u64, topic: str, payload: Vec<u8>, qos: u8) fails { neakasa.Error } {
+        let _ = neakasa.mqtt.validate_qos(qos)?
+        if topic.ends_with("/app/up/account/bind") {
+            let v = neakasa.json.loads(payload)?
+            let id = neakasa.json.val_str(neakasa.json.field(v, "id"))
+            state.with_mutex { mut s =>
+                if s.auto_reply_bind {
+                    let reply = "{\"id\":\"$id\",\"code\":200,\"data\":{}}"
+                    let next: Vec<neakasa.mqtt.PollOutcome> = [
+                        neakasa.mqtt.PollOutcome.Message {
+                            topic: "/sys/pk/dn/app/down/account/bind_reply",
+                            payload: std.bytes.of_str(reply),
+                        },
+                    ]
+                    for item in s.incoming {
+                        next.push(item.clone())
+                    }
+                    s.incoming = next
+                }
+            }
+        }
+    }
+
+    fn poll_message(_handle: u64, _timeout_ms: u64) -> neakasa.mqtt.PollOutcome fails { neakasa.Error } {
+        state.with_mutex { mut s =>
+            if s.incoming.is_empty() {
+                return neakasa.mqtt.PollOutcome.Closed
+            }
+            let first = s.incoming[0].clone()
+            let rest: Vec<neakasa.mqtt.PollOutcome> = []
+            for i in 1..s.incoming.len() {
+                rest.push(s.incoming[i].clone())
+            }
+            s.incoming = rest
+            first
+        }
+    }
+
+    fn close(_handle: u64) {}
+}
+
+test "status stream connects binds receives push update and reconnects" {
+    let aep_body = "{\"code\":200,\"data\":{\"productKey\":\"pk\",\"deviceName\":\"dn\",\"deviceSecret\":\"sec\"}}"
+    let http_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Prefix { prefix: "/app/aepauth/handle" }, 200, aep_body))
+
+    let push1 = "{\"params\":{\"deviceName\":\"BOX01\",\"items\":{\"Sand\":{\"value\":{\"percent\":80}}}}}"
+    let push2 = "{\"params\":{\"deviceName\":\"BOX01\",\"items\":{\"silentMode\":{\"value\":1}}}}"
+    let broker_state = Shared.new_mutex(move MockBrokerState {
+        incoming: [
+            neakasa.mqtt.PollOutcome.Message {
+                topic: "/sys/pk/dn/app/down/thing/properties",
+                payload: std.bytes.of_str(push1),
+            },
+            neakasa.mqtt.PollOutcome.Closed,
+            neakasa.mqtt.PollOutcome.Message {
+                topic: "/sys/pk/dn/app/down/thing/properties",
+                payload: std.bytes.of_str(push2),
+            },
+        ],
+    })
+    defer Shared.release_mutex(move broker_state)
+
+    let login = neakasa.LoginResult {
+        user_id: "456",
+        user_token: "tok",
+        aes_key: "0123456789abcdef",
+        aes_iv: "abcdef0123456789",
+        iot_token: "iot-tok",
+        iot_host: "us-east-1.api-iot.aliyuncs.com",
+    }
+
+    let opts = neakasa.stream.StreamOptions {
+        reconnect: .Some(neakasa.stream.ReconnectPolicy {
+            max_attempts: 2,
+            initial_delay_ms: 0,
+            max_delay_ms: 0,
+            multiplier: 1.0,
+        }),
+    }
+
+    provide {
+        http.Client.Stub(move http_cfg),
+        MockMqtt(broker_state),
+        std.sys.Host,
+    } {
+        let client = neakasa.NeakasaClient.with_endpoint("", "", "https://usapi.neakasapet.com/api", 5_000)?
+        client.resume_session(login)
+        let stream = client.status_stream(opts)?
+        assert !stream.is_running()
+        stream.start()?
+        assert stream.is_running()
+        // Idempotent start
+        stream.start()?
+
+        let .Some(u1) = stream.next()? else {
+            assert false
+            return
+        }
+        assert u1.device_name == "BOX01"
+        assert neakasa.json.val_int(neakasa.json.field(u1.changes, "sand_percent")) == 80
+
+        // Next pull hits Closed, reconnects automatically, re-binds, and delivers push2!
+        let .Some(u2) = stream.next()? else {
+            assert false
+            return
+        }
+        assert neakasa.json.field(u2.changes, "silent_mode").as_bool() == .Some(true)
+
+        stream.stop()
+        assert !stream.is_running()
+        stream.stop()
+    }
+
+    let opens = broker_state.with_mutex { mut s => s.opens }
+    assert opens == 2
+}

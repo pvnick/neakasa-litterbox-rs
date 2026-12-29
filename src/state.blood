@@ -1,0 +1,309 @@
+// Python-compatible private state files and optional Android session import.
+namespace neakasa.state
+
+pub struct SavedSession {
+    pub session: neakasa.LoginResult
+    pub base_url: str
+}
+
+pub fn SavedSession.to_json(s: SavedSession) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("session", s.session.to_json())
+    ob.push("base_url", neakasa.json.str_val(s.base_url))
+    ob.finish()
+}
+
+pub fn SavedSession.from_json(v: std.json.Value) -> SavedSession fails { neakasa.Error } {
+    if !v.is_object() {
+        fail neakasa.Error.InvalidResponse
+    }
+    let session = neakasa.LoginResult.from_json(neakasa.json.field(v, "session"))?
+    let base_url = match v.get_view("base_url") {
+        .Some(f) => match f.as_str() {
+            .Some(s) => s,
+            .None => fail neakasa.Error.InvalidResponse,
+        },
+        .None => fail neakasa.Error.InvalidResponse,
+    }
+    SavedSession { session, base_url }
+}
+
+pub struct Credentials {
+    pub email: str = ""
+    pub password: str = ""
+}
+
+pub fn Credentials.from_json(v: std.json.Value) -> Credentials fails { neakasa.Error } {
+    if !v.is_object() {
+        fail neakasa.Error.InvalidResponse
+    }
+    Credentials {
+        email: neakasa.json.val_str(neakasa.json.field(v, "email")),
+        password: neakasa.json.val_str(neakasa.json.field(v, "password")),
+    }
+}
+
+pub fn default_state_dir() -> str needs { std.sys.Env } fails { neakasa.Error } {
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        fail neakasa.Error.State
+    }
+    if home.is_empty() {
+        fail neakasa.Error.State
+    }
+    std.path.join(home, ".local/state/neakasa-api")
+}
+
+pub fn read_json_value(path: str) -> std.json.Value needs { std.sys.Fs } fails { neakasa.Error } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail neakasa.Error.State,
+    }
+    neakasa.json.loads(bytes)?
+}
+
+pub fn read_saved_session(path: str) -> SavedSession needs { std.sys.Fs } fails { neakasa.Error } {
+    SavedSession.from_json(read_json_value(path)?)?
+}
+
+pub fn read_credentials(path: str) -> Credentials needs { std.sys.Fs } fails { neakasa.Error } {
+    Credentials.from_json(read_json_value(path)?)?
+}
+
+priv fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { neakasa.Error } {
+    let exists = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail neakasa.Error.State,
+    }
+    if exists {
+        return
+    }
+    let parent = try { std.path.parent(dir)? } catch { NotFound => "" }
+    if !parent.is_empty() && parent != dir {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => fail neakasa.Error.State,
+        }
+    }
+    try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => {},
+        std.sys.IoError { .. } => fail neakasa.Error.State,
+    }
+}
+
+/// Atomic replacement avoids truncated sessions; secrets never become world-readable.
+pub fn save_session(dir: str, session: neakasa.LoginResult, base_url: str) needs { std.sys.Fs, std.sys.Random } fails { neakasa.Error } {
+    ensure_private_dir(dir)?
+    let tmp_name = ".session-${neakasa.auth.uuid_v4()?}.tmp"
+    let tmp_path = std.path.join(dir, tmp_name)
+    let saved = SavedSession {
+        session: session.clone(),
+        base_url: base_url.clone(),
+    }
+    let body = "${saved.to_json().encode()}\n"
+    try {
+        let fd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(tmp_path),
+            std.sys.OpenHow.CreateNew,
+            0o600,
+        )?
+        let write_ok = try {
+            std.sys.Fs.write_all(fd, std.bytes.of_str(body))?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let close_ok = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !write_ok || !close_ok {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => () }
+            fail neakasa.Error.State
+        }
+        std.sys.Fs.rename(tmp_path, std.path.join(dir, "session.json"))?
+        let _ = try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => () }
+            fail neakasa.Error.State
+        },
+        e => fail e,
+    }
+}
+
+priv fn parse_prefs(xml_src: str) -> Map<str, str> fails { neakasa.Error } {
+    let scanner = xml.Scanner.new()
+    try {
+        scanner.try_push(std.bytes.of_str(xml_src))?
+    } catch {
+        _ => fail neakasa.Error.InvalidResponse,
+    }
+    scanner.finish()
+    let out: Map<str, str> = Map.new()
+    let depth: u64 = 0
+    let active_name: Option<str> = .None
+    let active_text = ""
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            _ => fail neakasa.Error.InvalidResponse,
+        }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        depth += 1
+                        if depth == 2 {
+                            if token.attr(buf, "name") is .Some(attr) {
+                                active_name = .Some(attr.value(buf))
+                                active_text = ""
+                            } else {
+                                active_name = .None
+                            }
+                        }
+                    },
+                    .EmptyTag => {
+                        if depth == 1 {
+                            if token.attr(buf, "name") is .Some(attr) {
+                                out.insert(attr.value(buf), "")
+                            }
+                        }
+                    },
+                    .Text => {
+                        if depth == 2 && active_name.is_some() {
+                            let piece = try {
+                                std.text.from_utf8_slice(token.content(buf))?
+                            } catch {
+                                std.Malformed { .. } => fail neakasa.Error.InvalidResponse,
+                            }
+                            active_text.push(piece)
+                        }
+                    },
+                    .EndTag => {
+                        if depth == 2 {
+                            if active_name is .Some(n) {
+                                out.insert(n, active_text.clone())
+                            }
+                            active_name = .None
+                            active_text = ""
+                        }
+                        if depth > 0 {
+                            depth -= 1
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    out
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn decode_android_session(user_xml: str, secure_xml: str) -> SavedSession needs { std.sys.Clock } fails { neakasa.Error } {
+    let p = parse_prefs(user_xml)?
+    let secure = parse_prefs(secure_xml)?
+    let .Some(user_obj_b64) = p.lookup("USER_OBJ") else {
+        fail neakasa.Error.InvalidResponse
+    }
+    let raw = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(user_obj_b64), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail neakasa.Error.Crypto,
+    }
+    let user = neakasa.json.loads(raw)?
+    let session = neakasa.LoginResult.from_api(user.clone())?
+    let .Some(raw_base) = p.lookup("CurrentBaseRegionURL") else {
+        fail neakasa.Error.InvalidResponse
+    }
+    let base_url = trim_trailing_slashes(raw_base)
+    let key_hex = neakasa.auth.hex(neakasa.auth.hmac_sha1(
+        std.bytes.of_str(neakasa.constants.APP_SECRET),
+        std.bytes.of_str("safe-key-level-21${neakasa.constants.APP_KEY}"),
+    ))
+    let .Some(cred_b64) = secure.lookup("KEY_IOT_CREDENTIAL_DATAv2") else {
+        fail neakasa.Error.InvalidResponse
+    }
+    let bytes = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(cred_b64), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail neakasa.Error.Crypto,
+    }
+    if bytes.len() < 28 {
+        fail neakasa.Error.Crypto
+    }
+    let key_bytes = std.bytes.of_str(key_hex)
+    let plain = std.bytes.Bytes.new()
+    try {
+        std.crypto.aes_gcm_open(
+            key_bytes[0..16],
+            bytes[0..12],
+            [],
+            bytes[12..bytes.len()],
+            mut plain,
+        )?
+    } catch {
+        _ => fail neakasa.Error.Crypto,
+    }
+    let creds = neakasa.json.loads(plain.view_of())?
+    let ident = neakasa.json.field(creds, "identity")
+    let ali_ident = neakasa.json.field(neakasa.json.field(user, "userInfo"), "aliIdentityId")
+    if ident.is_null() || !neakasa.json.values_equal(ident, ali_ident) {
+        fail neakasa.Error.InvalidResponse
+    }
+    let .Some(iot_token) = neakasa.json.field(creds, "iotToken").as_str() else {
+        fail neakasa.Error.NotAuthenticated
+    }
+    if iot_token.is_empty() {
+        fail neakasa.Error.NotAuthenticated
+    }
+    session.iot_token = iot_token
+    SavedSession { session, base_url }
+}
+
+priv fn adb_read(path: str) -> str needs { std.sys.Process } fails { neakasa.Error } {
+    let cmd = std.sys.command("adb")
+    cmd.args = ["-s", "127.0.0.1:6520", "shell", "cat", path.clone()]
+    cmd.timeout_ns = 20_000_000_000
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => fail neakasa.Error.Timeout,
+        std.sys.IoError { .. } => fail neakasa.Error.State,
+    }
+    if output.timed_out {
+        fail neakasa.Error.Timeout
+    }
+    match output.status {
+        .Code { code: 0 } => output.stdout,
+        _ => fail neakasa.Error.State,
+    }
+}
+
+pub fn import_android() -> SavedSession needs { std.sys.Process, std.sys.Clock } fails { neakasa.Error } {
+    let user = adb_read("/data/data/com.jhkj.neakasa/shared_prefs/com.jhkj.neakasa_prefs.xml")?
+    let secure = adb_read("/data/data/com.jhkj.neakasa/shared_prefs/SecureDataStore.xml")?
+    decode_android_session(user, secure)?
+}

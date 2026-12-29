@@ -1,0 +1,106 @@
+namespace neakasa
+
+/// Errors deliberately exclude response bodies, URLs with queries, and credentials.
+@derive(Eq)
+pub enum Error {
+    NotAuthenticated
+    SessionExpired { code: i64 }
+    InvalidCredentials { code: i64 }
+    Authentication { code: i64 }
+    Api { code: i64 }
+    Http { status: u16 }
+    Transport
+    InvalidResponse
+    Crypto
+    InvalidInput { detail: str }
+    State
+    Mqtt
+    Timeout
+}
+
+pub fn Error.code(e: Error) -> Option<i64> {
+    match e {
+        .SessionExpired { code }
+        | .InvalidCredentials { code }
+        | .Authentication { code }
+        | .Api { code } => .Some(code),
+        _ => .None,
+    }
+}
+
+pub fn Error.kind(e: Error) -> str {
+    match e {
+        .SessionExpired { .. } => "SessionExpiredError",
+        .InvalidCredentials { .. } => "InvalidCredentialsError",
+        .Authentication { .. } => "AuthenticationError",
+        .Api { .. } => "ApiError",
+        .Http { .. } | .Transport | .Timeout | .Mqtt => "TransportError",
+        .NotAuthenticated => "NeakasaError",
+        .State => "StateError",
+        .Crypto => "CryptoError",
+        .InvalidInput { .. } => "ValidationError",
+        .InvalidResponse => "InvalidResponseError",
+    }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotAuthenticated => "not authenticated",
+        .SessionExpired { code } => "session expired (code $code)",
+        .InvalidCredentials { code } => "invalid credentials (code $code)",
+        .Authentication { code } => "authentication failed (code $code)",
+        .Api { code } => "API rejected request (code $code)",
+        .Http { status } => "HTTP request failed (status $status)",
+        .Transport => "network request failed",
+        .InvalidResponse => "invalid response format",
+        .Crypto => "cryptographic operation failed",
+        .InvalidInput { detail } => "invalid input: $detail",
+        .State => "state file operation failed",
+        .Mqtt => "MQTT connection failed",
+        .Timeout => "operation timed out",
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+pub fn unwrap_rest(value: std.json.Value) -> std.json.Value fails { Error } {
+    unwrap_rest_context(value, true)?
+}
+
+pub fn unwrap_rest_context(value: std.json.Value, auth: bool) -> std.json.Value fails { Error } {
+    let code = match value.get_view("code") {
+        .Some(v) => v.as_i64() ?? -1,
+        .None => -1,
+    }
+    if code != 0 && !auth {
+        fail Error.Api { code }
+    }
+    match code {
+        0 => match value.get_view("data") {
+            .Some(d) => d.to_owned(),
+            .None => std.json.Value.Null,
+        },
+        1007 | 3026 | 3027 => fail Error.SessionExpired { code },
+        3019 | 10060 | 10061 | 10192 => fail Error.InvalidCredentials { code },
+        _ => fail Error.Authentication { code },
+    }
+}
+
+pub fn unwrap_iot(value: std.json.Value) -> std.json.Value fails { Error } {
+    let code = match value.get_view("code") {
+        .Some(v) => v.as_i64() ?? -1,
+        .None => -1,
+    }
+    match code {
+        200 => match value.get_view("data") {
+            .Some(d) => d.to_owned(),
+            .None => std.json.Value.Null,
+        },
+        401 => fail Error.SessionExpired { code: 401 },
+        c => fail Error.Api { code: c },
+    }
+}

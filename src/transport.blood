@@ -1,0 +1,173 @@
+// HTTP transport over Blood's mockable `http.Client` service.
+namespace neakasa.transport
+
+@derive(Copy)
+pub struct Transport {
+    pub timeout_ms: u64 = 20_000
+}
+
+pub fn Transport.new(timeout_ms: u64) -> Transport {
+    Transport { timeout_ms }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Real gateways always use HTTPS. Loopback HTTP is permitted for offline tests.
+pub fn gateway_url(host: str) -> str fails { neakasa.Error } {
+    let url = if host.contains("://") {
+        host.clone()
+    } else {
+        "https://$host"
+    }
+    validate_base_url(url)?
+    trim_trailing_slashes(url)
+}
+
+pub fn validate_base_url(url: str) fails { neakasa.Error } {
+    let parsed = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => fail neakasa.Error.InvalidInput { detail: "invalid endpoint" },
+    }
+    if !parsed.userinfo.is_empty() || parsed.query.is_some() || parsed.fragment.is_some() {
+        fail neakasa.Error.InvalidInput { detail: "invalid endpoint" }
+    }
+    if parsed.scheme == "https" {
+        return
+    }
+    if parsed.scheme == "http" && (parsed.host == "localhost" || parsed.host == "127.0.0.1" || parsed.host == "[::1]") {
+        return
+    }
+    fail neakasa.Error.InvalidInput { detail: "endpoint requires HTTPS" }
+}
+
+priv fn apply_headers(move req: http.ClientRequest, headers: Map<str, str>) -> http.ClientRequest fails { neakasa.Error } {
+    let current = req
+    for entry in headers.entries() {
+        current = try {
+            current.with_header(entry.0, entry.1)?
+        } catch {
+            _ => fail neakasa.Error.Transport,
+        }
+    }
+    current
+}
+
+priv fn make_timeout(ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: ms,
+        headers_ms: ms,
+        total_ms: ms,
+        idle_ms: ms,
+    }
+}
+
+priv fn execute(t: Transport, move req: http.ClientRequest) -> std.json.Value needs { http.Client } fails { neakasa.Error } {
+    let configured = req.with_timeout(make_timeout(t.timeout_ms))
+    let resp = try {
+        http.Client.execute(configured)?
+    } catch {
+        http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => fail neakasa.Error.Timeout,
+        http.ClientError.Response { status, .. } => {
+            if status < 200 || status >= 300 {
+                fail neakasa.Error.Http { status }
+            }
+            fail neakasa.Error.Transport
+        },
+        _ => fail neakasa.Error.Transport,
+    }
+    // Do not retain a potentially sensitive error response body.
+    if resp.status < 200 || resp.status >= 300 {
+        fail neakasa.Error.Http { status: resp.status }
+    }
+    neakasa.json.loads(resp.bytes())?
+}
+
+pub fn Transport.get(
+    t: Transport,
+    url: str,
+    params: Vec<(str, str)>,
+    headers: Map<str, str>,
+) -> std.json.Value needs { http.Client } fails { neakasa.Error } {
+    let full_url = url.clone()
+    let has_query = full_url.contains("?")
+    for pair in params {
+        if has_query {
+            full_url.push("&")
+        } else {
+            full_url.push("?")
+            has_query = true
+        }
+        std.url.encode_form(mut full_url, pair.0)
+        full_url.push("=")
+        std.url.encode_form(mut full_url, pair.1)
+    }
+    let req = apply_headers(move http.ClientRequest.get(full_url), headers)?
+    execute(t, move req)?
+}
+
+pub fn Transport.post_json(
+    t: Transport,
+    url: str,
+    body: std.json.Value,
+    headers: Map<str, str>,
+) -> std.json.Value needs { http.Client } fails { neakasa.Error } {
+    let h = headers.clone()
+    h.insert("Content-Type", "application/json")
+    let req = apply_headers(move http.ClientRequest.post(url).with_json_body(body.encode()), h)?
+    execute(t, move req)?
+}
+
+pub fn Transport.iot(
+    t: Transport,
+    host: str,
+    path: str,
+    version: str,
+    token: Option<str>,
+    payload: std.json.Value,
+    language: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock, std.sys.Random } fails { neakasa.Error } {
+    let id = neakasa.auth.uuid_v4()?
+    let env = neakasa.auth.iot_envelope(payload, version, token, language, id)
+    let body_bytes = std.bytes.of_str(env.encode())
+    let full_path = "$path?x-ca-request-id=$id"
+    let ms = neakasa.auth.now_ms()
+    let date = neakasa.auth.format_http_date((ms / 1000).to_i64())
+    let nonce = neakasa.auth.uuid_v4()?
+    let headers = neakasa.auth.iot_headers(full_path, body_bytes, ms, nonce, date)
+    let base = gateway_url(host)?
+    let req = apply_headers(
+        move http.ClientRequest.post("$base$full_path").with_bytes_body(move body_bytes),
+        headers,
+    )?
+    execute(t, move req)?
+}
+
+pub fn Transport.oa(
+    t: Transport,
+    host: str,
+    path: str,
+    body: std.json.Value,
+    vid: Option<str>,
+) -> std.json.Value needs { http.Client, std.sys.Clock, std.sys.Random } fails { neakasa.Error } {
+    let (canonical, wire) = neakasa.auth.oa_body(body)?
+    let sec = neakasa.auth.now_ms() / 1000
+    let date = neakasa.auth.format_http_date(sec.to_i64())
+    let nonce = neakasa.auth.uuid_v4()?
+    let headers = neakasa.auth.oa_headers(path, canonical, sec, nonce, date)
+    if vid is .Some(v) {
+        headers.insert("vid", v.clone())
+    }
+    let base = gateway_url(host)?
+    let req = apply_headers(
+        move http.ClientRequest.post("$base$path").with_bytes_body(move std.bytes.of_str(wire)),
+        headers,
+    )?
+    execute(t, move req)?
+}

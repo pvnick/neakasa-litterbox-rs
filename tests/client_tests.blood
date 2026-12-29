@@ -1,0 +1,236 @@
+// Client workflow, Aliyun handshake, device controls, and error dispatch tests.
+namespace neakasa.client_tests
+
+priv fn sample_login() -> neakasa.LoginResult {
+    neakasa.LoginResult {
+        user_id: "456",
+        user_token: "tok-1",
+        aes_key: "0123456789abcdef",
+        aes_iv: "abcdef0123456789",
+        user_info: neakasa.UserInfo {
+            user_id: 1,
+            user_name: "cat@example.invalid",
+            ali_user_id: 456,
+            ali_authentication_token: "ali-auth-code",
+        },
+        issued_at: 1_700_000_000.0,
+        iot_token: "iot-tok-1",
+        iot_host: "http://127.0.0.1:9999",
+    }
+}
+
+priv fn sample_device() -> neakasa.Device {
+    neakasa.Device {
+        iot_id: "iot-dev-1",
+        product_key: "pk-1",
+        product_name: "M1",
+        device_name: "BOX01",
+        role: neakasa.DeviceRole.Owner,
+        status: 1,
+    }
+}
+
+test "validate base url enforces https except loopback" {
+    neakasa.transport.validate_base_url("https://usapi.neakasapet.com/api")?
+    neakasa.transport.validate_base_url("http://127.0.0.1:8080/api")?
+    neakasa.transport.validate_base_url("http://localhost:8080")?
+    let rejected_http = try {
+        neakasa.transport.validate_base_url("http://example.invalid/api")?
+        false
+    } catch {
+        neakasa.Error.InvalidInput { .. } => true,
+        _ => false,
+    }
+    assert rejected_http
+    let rejected_query = try {
+        neakasa.transport.validate_base_url("https://usapi.neakasapet.com/api?x=1")?
+        false
+    } catch {
+        neakasa.Error.InvalidInput { .. } => true,
+        _ => false,
+    }
+    assert rejected_query
+}
+
+test "error dispatch maps rest and iot status codes" {
+    let ok_rest = std.json.Value.parse("{\"code\":0,\"data\":{\"ok\":true}}")?
+    let d = neakasa.unwrap_rest(ok_rest)?
+    assert neakasa.json.field(d, "ok").as_bool() == .Some(true)
+
+    let exp = try {
+        let _ = neakasa.unwrap_rest(std.json.Value.parse("{\"code\":1007}")?)?
+        false
+    } catch {
+        neakasa.Error.SessionExpired { code: 1007 } => true,
+        _ => false,
+    }
+    assert exp
+
+    let bad_cred = try {
+        let _ = neakasa.unwrap_rest(std.json.Value.parse("{\"code\":10060}")?)?
+        false
+    } catch {
+        neakasa.Error.InvalidCredentials { code: 10060 } => true,
+        _ => false,
+    }
+    assert bad_cred
+
+    let iot_exp = try {
+        let _ = neakasa.unwrap_iot(std.json.Value.parse("{\"code\":401}")?)?
+        false
+    } catch {
+        neakasa.Error.SessionExpired { code: 401 } => true,
+        _ => false,
+    }
+    assert iot_exp
+
+    let iot_api = try {
+        let _ = neakasa.unwrap_iot(std.json.Value.parse("{\"code\":2043}")?)?
+        false
+    } catch {
+        neakasa.Error.Api { code: 2043 } => true,
+        _ => false,
+    }
+    assert iot_api
+}
+
+test "full login and eu aliyun handshake routes to regional gateway" {
+    let login_tok = neakasa.auth.boot_encrypt("tok-eu@456@0123456789abcdef@abcdef0123456789")?
+    let login_body = "{\"code\":0,\"data\":{\"loginToken\":\"$login_tok\",\"userInfo\":{\"userId\":1,\"userName\":\"eu@example.invalid\",\"aliUserId\":456,\"aliAuthenticationToken\":\"eu-auth\"}}}"
+    let region_body = "{\"code\":200,\"data\":{\"oaApiGatewayEndpoint\":\"eu-oa.aliyuncs.com\",\"apiGatewayEndpoint\":\"eu-central-1.api-iot.aliyuncs.com\"}}"
+    let connect_body = "{\"success\":\"true\",\"data\":{\"successful\":\"true\",\"vid\":\"vid-eu-1\"}}"
+    let oauth_body = "{\"success\":\"true\",\"data\":{\"successful\":\"true\",\"data\":{\"loginSuccessResult\":{\"sid\":\"sid-eu-1\"}}}}"
+    let session_body = "{\"code\":200,\"data\":{\"iotToken\":\"eu-iot-token\"}}"
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Prefix { prefix: "/api/login" }, 200, login_body))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Prefix { prefix: "/living/account/region/get" }, 200, region_body))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/api/prd/connect.json" }, 200, connect_body))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/api/prd/loginbyoauth.json" }, 200, oauth_body))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Prefix { prefix: "/account/createSessionByAuthCode" }, 200, session_body))
+
+    provide { http.Client.Stub(move cfg), std.sys.Host } {
+        let client = neakasa.NeakasaClient.new("eu@example.invalid", "secret-pass", neakasa.Region.Eu)?
+        let res = client.login(.None)?
+        assert res.user_id == "456"
+        assert res.user_token == "tok-eu"
+        assert res.iot_token == "eu-iot-token"
+        assert res.iot_host == "eu-central-1.api-iot.aliyuncs.com"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 5
+        assert reqs[0].url.starts_with("https://euapi.neakasa.com/api/login?")
+        assert reqs[1].url.starts_with("https://cn-shanghai.api-iot.aliyuncs.com/living/account/region/get?")
+        assert reqs[2].url == "https://eu-oa.aliyuncs.com/api/prd/connect.json"
+        assert reqs[3].url == "https://eu-oa.aliyuncs.com/api/prd/loginbyoauth.json"
+        assert reqs[3].headers.get("vid") == .Some("vid-eu-1")
+        assert reqs[4].url.starts_with("https://eu-central-1.api-iot.aliyuncs.com/account/createSessionByAuthCode?")
+    }
+}
+
+test "client lists devices cats records statistics and updates cat weight" {
+    let devs_body = "{\"code\":200,\"data\":{\"data\":[{\"iotId\":\"iot-dev-1\",\"productKey\":\"pk-1\",\"productName\":\"M1\",\"deviceName\":\"BOX01\",\"owned\":1,\"status\":1}]}}"
+    let cats_body = "{\"code\":0,\"data\":[{\"id\":7,\"name\":\"Mochi\",\"weight\":\"4.8\",\"unit\":\"kg\",\"gender\":2,\"enabled\":1}]}"
+    let recs_body = "{\"code\":0,\"data\":{\"record_list\":[{\"record_id\":9,\"type\":1,\"cat_id\":7,\"start_time\":10,\"end_time\":57,\"weight\":4.8,\"unit\":\"kg\"}]}}"
+    let stats_body = "{\"code\":0,\"data\":[{\"date\":\"2026-10-15\",\"num\":2,\"weight\":4.8,\"weight_avg\":4.8,\"toilet_total_second\":47,\"unit\":\"kg\"}]}"
+    let update_body = "{\"code\":0,\"data\":{}}"
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Prefix { prefix: "/uc/listBindingByAccount" }, 200, devs_body))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Prefix { prefix: "/api/catbox/cat/list" }, 200, cats_body))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Prefix { prefix: "/api/catbox/record" }, 200, recs_body))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Prefix { prefix: "/api/catbox/toilet/statistics" }, 200, stats_body))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/api/catbox/cat/update" }, 200, update_body))
+
+    provide { http.Client.Stub(move cfg), std.sys.Host } {
+        let client = neakasa.NeakasaClient.with_endpoint("", "", "http://127.0.0.1:9999/api", 5_000)?
+        client.resume_session(sample_login())
+
+        let devs = client.list_devices()?
+        assert devs.len() == 1
+        assert devs[0].device_name == "BOX01"
+        assert devs[0].role == neakasa.DeviceRole.Owner
+
+        let cats = client.list_cats("BOX01")?
+        assert cats.len() == 1
+        assert cats[0].name == "Mochi"
+        assert cats[0].is_enabled()
+
+        let recs = client.get_toilet_records("BOX01", 10, 100)?
+        assert recs.len() == 1
+        assert recs[0].duration_seconds() == 47
+
+        let stats = client.get_toilet_statistics("BOX01", 10, 100, -18000)?
+        assert stats.len() == 1
+        assert stats[0].num == 2
+
+        client.set_cat_weight("BOX01", 7, 5.1, neakasa.WeightUnit.Kg, -18000)?
+
+        let bad_id = try {
+            client.set_cat_weight("BOX01", 0, 5.0, neakasa.WeightUnit.Kg, 0)?
+            false
+        } catch {
+            neakasa.Error.InvalidInput { .. } => true,
+            _ => false,
+        }
+        assert bad_id
+
+        let bad_weight = try {
+            client.set_cat_weight("BOX01", 7, -1.0, neakasa.WeightUnit.Kg, 0)?
+            false
+        } catch {
+            neakasa.Error.InvalidInput { .. } => true,
+            _ => false,
+        }
+        assert bad_weight
+    }
+}
+
+test "set auto clean preserves cleanCfg fields and controls validate inputs" {
+    let props_body = "{\"code\":200,\"data\":{\"cleanCfg\":{\"value\":{\"active\":0,\"cleanType\":2,\"cleanParam\":15,\"extra\":99}}}}"
+    let ok_iot = "{\"code\":200,\"data\":{}}"
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Prefix { prefix: "/thing/properties/get" }, 200, props_body))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Prefix { prefix: "/thing/properties/set" }, 200, ok_iot))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Prefix { prefix: "/thing/service/invoke" }, 200, ok_iot))
+
+    provide { http.Client.Stub(move cfg), std.sys.Host } {
+        let client = neakasa.NeakasaClient.with_endpoint("", "", "http://127.0.0.1:9999/api", 5_000)?
+        client.resume_session(sample_login())
+        client.register_device(sample_device())
+
+        client.set_auto_clean("BOX01", true)?
+        client.set_auto_level("BOX01", true)?
+        client.set_silent_mode("BOX01", false)?
+        client.set_child_lock("BOX01", true)?
+        client.start_clean("BOX01")?
+        client.stop_clean("BOX01")?
+        client.start_level("BOX01")?
+        client.stop_level("BOX01")?
+        client.calibrate_sand("BOX01", 50)?
+
+        let bad_cal = try {
+            client.calibrate_sand("BOX01", 0)?
+            false
+        } catch {
+            neakasa.Error.InvalidInput { .. } => true,
+            _ => false,
+        }
+        assert bad_cal
+
+        let reqs = http.ClientStubCtrl.requests()
+        // reqs[1] is /thing/properties/set from set_auto_clean
+        match reqs[1].body {
+            .Bytes { data } => {
+                let env = neakasa.json.loads(data)?
+                let clean_cfg = neakasa.json.field(neakasa.json.field(neakasa.json.field(env, "params"), "items"), "cleanCfg")
+                assert neakasa.json.val_int(neakasa.json.field(clean_cfg, "active")) == 1
+                assert neakasa.json.val_int(neakasa.json.field(clean_cfg, "cleanType")) == 2
+                assert neakasa.json.val_int(neakasa.json.field(clean_cfg, "cleanParam")) == 15
+                assert neakasa.json.val_int(neakasa.json.field(clean_cfg, "extra")) == 99
+            },
+            _ => assert false,
+        }
+    }
+}

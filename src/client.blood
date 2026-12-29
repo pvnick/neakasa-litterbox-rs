@@ -1,0 +1,568 @@
+// Neakasa client. Login is explicit; a cached session can be resumed without network I/O.
+namespace neakasa
+
+pub struct NeakasaClient {
+    pub transport: neakasa.transport.Transport
+    priv email: str
+    priv password: str
+    priv base_url: str
+    priv language: str = "en"
+    priv login: Option<LoginResult> = .None
+    priv devices: Map<str, Device> = Map.new()
+    priv bootstrap_host: str = "cn-shanghai.api-iot.aliyuncs.com"
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn NeakasaClient.new(email: str, password: str, geo: Region) -> NeakasaClient fails { Error } {
+    NeakasaClient.with_endpoint(email, password, geo.web_url(), 20_000)?
+}
+
+pub fn NeakasaClient.with_endpoint(
+    email: str,
+    password: str,
+    base_url: str,
+    timeout_ms: u64,
+) -> NeakasaClient fails { Error } {
+    neakasa.transport.validate_base_url(base_url)?
+    NeakasaClient {
+        transport: neakasa.transport.Transport.new(timeout_ms),
+        email: email.clone(),
+        password: password.clone(),
+        base_url: trim_trailing_slashes(base_url),
+    }
+}
+
+pub fn NeakasaClient.set_language(mut c: NeakasaClient, language: str) {
+    c.language = language.clone()
+}
+
+/// Override bootstrap gateway for regional testing or a compatible gateway.
+pub fn NeakasaClient.set_bootstrap_host(mut c: NeakasaClient, host: str) fails { Error } {
+    let _ = neakasa.transport.gateway_url(host)?
+    c.bootstrap_host = host.clone()
+}
+
+pub fn NeakasaClient.base_url(c: NeakasaClient) -> str {
+    c.base_url.clone()
+}
+
+pub fn NeakasaClient.is_authenticated(c: NeakasaClient) -> bool {
+    c.login.is_some()
+}
+
+pub fn NeakasaClient.login_result(c: NeakasaClient) -> Option<LoginResult> {
+    c.login.clone()
+}
+
+pub fn NeakasaClient.resume_session(mut c: NeakasaClient, login: LoginResult) {
+    c.login = .Some(login.clone())
+}
+
+pub fn NeakasaClient.register_device(mut c: NeakasaClient, device: Device) {
+    c.devices.insert(device.device_name.clone(), device.clone())
+}
+
+pub fn NeakasaClient.require_session(c: NeakasaClient) -> LoginResult fails { Error } {
+    match c.login.clone() {
+        .Some(s) => s,
+        .None => fail Error.NotAuthenticated,
+    }
+}
+
+pub fn NeakasaClient.require_iot_session(c: NeakasaClient) -> str fails { Error } {
+    let s = c.require_session()?
+    if s.iot_token.is_empty() {
+        fail Error.NotAuthenticated
+    }
+    s.iot_token
+}
+
+pub fn NeakasaClient.status_stream(c: NeakasaClient, options: neakasa.stream.StreamOptions) -> neakasa.stream.StatusStream fails { Error } {
+    neakasa.stream.StatusStream.new(c.transport, c.require_session()?, options)?
+}
+
+pub fn NeakasaClient.watch_status(
+    c: NeakasaClient,
+    options: neakasa.stream.StreamOptions,
+) -> neakasa.stream.StatusStream needs { http.Client, neakasa.mqtt.MqttSession, std.sys.Clock, std.sys.Random } fails { Error } {
+    neakasa.stream.StatusStream.connect(c.transport, c.require_session()?, options)?
+}
+
+/// None forces a fresh login; Some resumes and bootstraps IoT only if missing.
+pub fn NeakasaClient.login(
+    mut c: NeakasaClient,
+    cached: Option<LoginResult>,
+) -> LoginResult needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.login = cached.clone()
+    if c.login.is_none() {
+        c.login_rest()?
+    }
+    if c.require_session()?.iot_token.is_empty() {
+        c.authenticate_aliyun()?
+    }
+    c.require_session()?
+}
+
+pub fn NeakasaClient.login_rest(mut c: NeakasaClient) needs { http.Client, std.sys.Clock } fails { Error } {
+    if c.email.is_empty() || c.password.is_empty() {
+        fail Error.InvalidInput { detail: "saved credentials unavailable" }
+    }
+    let ob = std.json.object()
+    ob.push("areaCode", neakasa.json.str_val("1"))
+    ob.push("productId", neakasa.json.str_val("a123nCqsrQm3vEbt"))
+    ob.push("userName", neakasa.json.str_val(c.email))
+    ob.push("phone", neakasa.json.str_val(""))
+    ob.push("email", neakasa.json.str_val(c.email))
+    ob.push("password", neakasa.json.str_val(neakasa.auth.md5_double_hex(c.password)))
+    ob.push("userAppVersion", neakasa.json.str_val("2.2.6"))
+    ob.push("deviceNumber", neakasa.json.str_val("neakasa-litterbox-sdk"))
+    ob.push("deviceToken", neakasa.json.str_val("neakasa-litterbox-sdk"))
+    ob.push("deviceType", neakasa.json.str_val("2"))
+    ob.push("devSysVer", neakasa.json.str_val(neakasa.constants.USER_AGENT))
+    let params_json = ob.finish().encode()
+    let query: Vec<(str, str)> = [("data", params_json)]
+    let result = c.transport.get(
+        "${c.base_url}/login",
+        query,
+        neakasa.auth.rest_headers(c.language, neakasa.auth.now_ms() / 1000),
+    )?
+    c.login = .Some(LoginResult.from_api(unwrap_rest(result)?)?)
+}
+
+priv fn check_oa(v: std.json.Value) fails { Error } {
+    let ok1 = neakasa.json.field(v, "success").as_str()
+    let ok2 = neakasa.json.field(neakasa.json.field(v, "data"), "successful").as_str()
+    match (ok1, ok2) {
+        (.Some("true"), .Some("true")) => {},
+        _ => fail Error.Authentication { code: -1 },
+    }
+}
+
+pub fn NeakasaClient.authenticate_aliyun(mut c: NeakasaClient) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let sess = c.require_session()?
+    let auth_code = sess.user_info.ali_authentication_token.clone()
+    if auth_code.is_empty() {
+        fail Error.InvalidInput { detail: "missing Aliyun authentication token" }
+    }
+    let language = "${c.language}-US"
+
+    let reg_payload = std.json.object()
+    reg_payload.push("authCode", neakasa.json.str_val(auth_code))
+    reg_payload.push("type", neakasa.json.str_val("THIRD_AUTHCODE"))
+    let region_info = unwrap_iot(
+        c.transport.iot(
+            c.bootstrap_host,
+            "/living/account/region/get",
+            "1.0.2",
+            .None,
+            reg_payload.finish(),
+            language,
+        )?,
+    )?
+    let oa = try {
+        neakasa.json.nonempty_str(neakasa.json.field(region_info, "oaApiGatewayEndpoint"))?
+    } catch {
+        _ => fail Error.Api { code: -1 },
+    }
+    let gateway = try {
+        neakasa.json.nonempty_str(neakasa.json.field(region_info, "apiGatewayEndpoint"))?
+    } catch {
+        _ => fail Error.Api { code: -1 },
+    }
+
+    let ctx = std.json.object()
+    ctx.push("appKey", neakasa.json.str_val(neakasa.constants.APP_KEY))
+    let cfg = std.json.object()
+    cfg.push("version", neakasa.json.i64_val(0))
+    cfg.push("lastModify", neakasa.json.i64_val(0))
+    let req_inner = std.json.object()
+    req_inner.push("context", ctx.finish())
+    req_inner.push("config", cfg.finish())
+    req_inner.push("device", neakasa.json.empty_object())
+    let connect_body = std.json.object()
+    connect_body.push("request", req_inner.finish())
+
+    let connect = c.transport.oa(oa, "/api/prd/connect.json", connect_body.finish(), .None)?
+    try { check_oa(connect)? } catch { _ => fail Error.Api { code: -1 } }
+    let vid = try {
+        neakasa.json.nonempty_str(neakasa.json.field(neakasa.json.field(connect, "data"), "vid"))?
+    } catch {
+        _ => fail Error.Api { code: -1 },
+    }
+
+    let oauth_inner = std.json.object()
+    oauth_inner.push("authCode", neakasa.json.str_val(auth_code))
+    oauth_inner.push("oauthPlateform", neakasa.json.i64_val(23))
+    oauth_inner.push("oauthAppKey", neakasa.json.str_val(neakasa.constants.APP_KEY))
+    oauth_inner.push("riskControlInfo", neakasa.json.empty_object())
+    let oauth_body = std.json.object()
+    oauth_body.push("loginByOauthRequest", oauth_inner.finish())
+
+    let login = c.transport.oa(oa, "/api/prd/loginbyoauth.json", oauth_body.finish(), .Some(vid))?
+    check_oa(login)?
+    let d1 = neakasa.json.field(login, "data")
+    let d2 = neakasa.json.field(d1, "data")
+    let lsr = neakasa.json.field(d2, "loginSuccessResult")
+    let sid = try {
+        neakasa.json.nonempty_str(neakasa.json.field(lsr, "sid"))?
+    } catch {
+        _ => fail Error.Authentication { code: -1 },
+    }
+
+    let sess_inner = std.json.object()
+    sess_inner.push("authCode", neakasa.json.str_val(sid))
+    sess_inner.push("accountType", neakasa.json.str_val("OA_SESSION"))
+    sess_inner.push("appKey", neakasa.json.str_val(neakasa.constants.APP_KEY))
+    let sess_body = std.json.object()
+    sess_body.push("request", sess_inner.finish())
+
+    let result = try {
+        unwrap_iot(
+            c.transport.iot(
+                gateway,
+                "/account/createSessionByAuthCode",
+                "1.0.4",
+                .None,
+                sess_body.finish(),
+                language,
+            )?,
+        )?
+    } catch {
+        e => fail Error.Authentication { code: e.code() ?? -1 },
+    }
+    let token = try {
+        neakasa.json.nonempty_str(neakasa.json.field(result, "iotToken"))?
+    } catch {
+        _ => fail Error.Authentication { code: -1 },
+    }
+    let updated = sess.with_iot_session(token, gateway)
+    c.login = .Some(updated)
+}
+
+pub fn NeakasaClient.refresh_iot(mut c: NeakasaClient) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ok = try {
+        c.authenticate_aliyun()?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        c.login_rest()?
+        c.authenticate_aliyun()?
+    }
+}
+
+pub fn NeakasaClient.iot(
+    mut c: NeakasaClient,
+    path: str,
+    version: str,
+    payload: std.json.Value,
+) -> std.json.Value needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    for attempt in 0..2 {
+        let session = c.require_session()?
+        let _ = c.require_iot_session()?
+        let raw = c.transport.iot(
+            session.iot_host,
+            path,
+            version,
+            .Some(session.iot_token),
+            payload.clone(),
+            "${c.language}-US",
+        )?
+        let res = try {
+            let v = unwrap_iot(raw)?
+            Result<std.json.Value, Error>.Ok(v)
+        } catch {
+            e => Result<std.json.Value, Error>.Err(e),
+        }
+        match res {
+            .Ok(v) => return v.clone(),
+            .Err(.SessionExpired { .. }) if attempt == 0 => {
+                c.refresh_iot()?
+            },
+            .Err(e) => fail e,
+        }
+    }
+    fail Error.SessionExpired { code: 401 }
+}
+
+pub fn NeakasaClient.rest_get(
+    c: NeakasaClient,
+    path: str,
+    params: Vec<(str, str)>,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { Error } {
+    let session = c.require_session()?
+    let full_params = params.clone()
+    full_params.push(("user_id", session.user_id.clone()))
+    let headers = neakasa.auth.authenticated_headers(
+        session.user_id,
+        session.user_token,
+        session.aes_key,
+        session.aes_iv,
+        c.language,
+        neakasa.auth.now_ms(),
+    )?
+    unwrap_rest(c.transport.get("${c.base_url}$path", full_params, headers)?)?
+}
+
+priv fn rest_post(
+    c: NeakasaClient,
+    path: str,
+    payload: std.json.Value,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { Error } {
+    let session = c.require_session()?
+    let uid = try {
+        std.num.parse_i64(session.user_id)?
+    } catch {
+        _ => fail Error.InvalidInput { detail: "invalid session user ID" },
+    }
+    let with_uid = neakasa.json.obj_with_field(payload, "user_id", neakasa.json.i64_val(uid))
+    let headers = neakasa.auth.authenticated_headers(
+        session.user_id,
+        session.user_token,
+        session.aes_key,
+        session.aes_iv,
+        c.language,
+        neakasa.auth.now_ms(),
+    )?
+    unwrap_rest(c.transport.post_json("${c.base_url}$path", with_uid, headers)?)?
+}
+
+pub fn NeakasaClient.list_devices(
+    mut c: NeakasaClient,
+) -> Vec<Device> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let data = c.iot("/uc/listBindingByAccount", "1.0.8", neakasa.json.empty_object())?
+    let raw_list = neakasa.json.objects_strict(neakasa.json.field(data, "data"))?
+    let devices: Vec<Device> = []
+    let next_map: Map<str, Device> = Map.new()
+    for entry in raw_list {
+        let d = Device.from_api(entry)
+        next_map.insert(d.device_name.clone(), d.clone())
+        devices.push(move d)
+    }
+    c.devices = next_map
+    devices
+}
+
+pub fn NeakasaClient.resolve(
+    mut c: NeakasaClient,
+    name: str,
+) -> Device needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = c.require_session()?
+    if !c.devices.contains(name) {
+        let _ = c.list_devices()?
+    }
+    match c.devices.lookup(name) {
+        .Some(d) => d,
+        .None => fail Error.InvalidInput { detail: "device not registered" },
+    }
+}
+
+pub fn NeakasaClient.rest_params(
+    mut c: NeakasaClient,
+    name: str,
+) -> Vec<(str, str)> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let device = c.resolve(name)?
+    [
+        ("device_name", name.clone()),
+        ("bind_status", "${device.role.to_i64()}"),
+    ]
+}
+
+pub fn NeakasaClient.list_cats(
+    mut c: NeakasaClient,
+    name: str,
+) -> Vec<Cat> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let params = c.rest_params(name)?
+    let value = c.rest_get("/catbox/cat/list", params)?
+    let raw_list = neakasa.json.objects_strict(value)?
+    let out: Vec<Cat> = []
+    for entry in raw_list {
+        out.push(Cat.from_api(entry))
+    }
+    out
+}
+
+pub fn NeakasaClient.get_toilet_records(
+    mut c: NeakasaClient,
+    name: str,
+    start: i64,
+    end: i64,
+) -> Vec<ToiletRecord> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let params = c.rest_params(name)?
+    params.push(("start_time", "$start"))
+    params.push(("end_time", "$end"))
+    let value = c.rest_get("/catbox/record", params)?
+    let raw_list = neakasa.json.objects_strict(neakasa.json.field(value, "record_list"))?
+    let out: Vec<ToiletRecord> = []
+    for entry in raw_list {
+        out.push(ToiletRecord.from_api(entry))
+    }
+    out
+}
+
+pub fn NeakasaClient.get_toilet_statistics(
+    mut c: NeakasaClient,
+    name: str,
+    start: i64,
+    end: i64,
+    zone_seconds: i32,
+) -> Vec<DailyStatistics> needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let params = c.rest_params(name)?
+    params.push(("start_time", "$start"))
+    params.push(("end_time", "$end"))
+    params.push(("zone", "$zone_seconds"))
+    let value = c.rest_get("/catbox/toilet/statistics", params)?
+    let raw_list = neakasa.json.objects_strict(value)?
+    let out: Vec<DailyStatistics> = []
+    for entry in raw_list {
+        out.push(DailyStatistics.from_api(entry))
+    }
+    out
+}
+
+/// Explicit unit; never replays an ambiguous mutation or overwrites other profile fields.
+pub fn NeakasaClient.set_cat_weight(
+    mut c: NeakasaClient,
+    name: str,
+    cat_id: i64,
+    weight: f64,
+    unit: WeightUnit,
+    zone_seconds: i32,
+) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    if cat_id <= 0 {
+        fail Error.InvalidInput { detail: "cat_id must be positive" }
+    }
+    if !std.f64.is_finite(weight) || weight <= 0.0 {
+        fail Error.InvalidInput { detail: "weight must be finite and positive" }
+    }
+    let device = c.resolve(name)?
+    let ob = std.json.object()
+    ob.push("device_name", neakasa.json.str_val(name))
+    ob.push("bind_status", neakasa.json.i64_val(device.role.to_i64()))
+    ob.push("id", neakasa.json.i64_val(cat_id))
+    ob.push("weight", neakasa.json.f64_val(weight))
+    ob.push("unit", neakasa.json.str_val(unit.as_str()))
+    ob.push("scene", neakasa.json.str_val("catDetail"))
+    ob.push("zone", neakasa.json.i64_val(zone_seconds.to_i64()))
+    let _ = rest_post(c, "/catbox/cat/update", ob.finish())?
+}
+
+pub fn NeakasaClient.get_properties(
+    mut c: NeakasaClient,
+    name: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let device = c.resolve(name)?
+    let payload = std.json.object()
+    payload.push("iotId", neakasa.json.str_val(device.iot_id))
+    let v = c.iot("/thing/properties/get", "1.0.4", payload.finish())?
+    if !v.is_object() {
+        fail Error.InvalidResponse
+    }
+    v
+}
+
+pub fn NeakasaClient.get_status(
+    mut c: NeakasaClient,
+    name: str,
+) -> DeviceStatus needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    DeviceStatus.from_response(c.get_properties(name)?)
+}
+
+priv fn invoke_service(
+    mut c: NeakasaClient,
+    name: str,
+    identifier: str,
+    args: std.json.Value,
+) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let device = c.resolve(name)?
+    let payload = std.json.object()
+    payload.push("iotId", neakasa.json.str_val(device.iot_id))
+    payload.push("identifier", neakasa.json.str_val(identifier))
+    payload.push("args", args)
+    let _ = c.iot("/thing/service/invoke", "1.0.5", payload.finish())?
+}
+
+priv fn set_property(
+    mut c: NeakasaClient,
+    name: str,
+    key: str,
+    value: std.json.Value,
+) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let device = c.resolve(name)?
+    let items = std.json.object()
+    items.push(key, value)
+    let payload = std.json.object()
+    payload.push("iotId", neakasa.json.str_val(device.iot_id))
+    payload.push("items", items.finish())
+    let _ = c.iot("/thing/properties/set", "1.0.5", payload.finish())?
+}
+
+pub fn NeakasaClient.start_clean(mut c: NeakasaClient, name: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let args = std.json.object()
+    args.push("bStartClean", neakasa.json.i64_val(1))
+    invoke_service(mut c, name, "cleanNow", args.finish())?
+}
+
+pub fn NeakasaClient.stop_clean(mut c: NeakasaClient, name: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let args = std.json.object()
+    args.push("bStartClean", neakasa.json.i64_val(0))
+    invoke_service(mut c, name, "cleanNow", args.finish())?
+}
+
+pub fn NeakasaClient.start_level(mut c: NeakasaClient, name: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let args = std.json.object()
+    args.push("bStartLeveling", neakasa.json.i64_val(1))
+    invoke_service(mut c, name, "sandLeveling", args.finish())?
+}
+
+pub fn NeakasaClient.stop_level(mut c: NeakasaClient, name: str) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let args = std.json.object()
+    args.push("bStartLeveling", neakasa.json.i64_val(0))
+    invoke_service(mut c, name, "sandLeveling", args.finish())?
+}
+
+pub fn NeakasaClient.set_auto_clean(mut c: NeakasaClient, name: str, enabled: bool) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let p = c.get_properties(name)?
+    let config = neakasa.json.field(neakasa.json.field(p, "cleanCfg"), "value")
+    if !config.is_object()
+        || !neakasa.json.field(config, "cleanType").is_number()
+        || !neakasa.json.field(config, "cleanParam").is_number()
+    {
+        fail Error.InvalidResponse
+    }
+    let updated = neakasa.json.obj_with_field(
+        config,
+        "active",
+        neakasa.json.i64_val(if enabled { 1 } else { 0 }),
+    )
+    set_property(mut c, name, "cleanCfg", updated)?
+}
+
+pub fn NeakasaClient.set_auto_level(mut c: NeakasaClient, name: str, enabled: bool) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    set_property(mut c, name, "autoLevel", neakasa.json.i64_val(if enabled { 1 } else { 0 }))?
+}
+
+pub fn NeakasaClient.set_silent_mode(mut c: NeakasaClient, name: str, enabled: bool) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    set_property(mut c, name, "silentMode", neakasa.json.i64_val(if enabled { 1 } else { 0 }))?
+}
+
+pub fn NeakasaClient.set_child_lock(mut c: NeakasaClient, name: str, enabled: bool) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    set_property(mut c, name, "childLockOnOff", neakasa.json.i64_val(if enabled { 1 } else { 0 }))?
+}
+
+pub fn NeakasaClient.calibrate_sand(mut c: NeakasaClient, name: str, percent: i64) needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    if percent < 1 || percent > 100 {
+        fail Error.InvalidInput { detail: "percent must be in 1..100" }
+    }
+    let args = std.json.object()
+    args.push("percent", neakasa.json.i64_val(percent))
+    invoke_service(mut c, name, "sandAdj", args.finish())?
+}

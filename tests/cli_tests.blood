@@ -1,0 +1,171 @@
+// CLI tests matching tests/cli.rs plus end-to-end mocked command execution.
+namespace neakasa.cli_tests
+
+priv layer DummyMqtt: neakasa.mqtt.MqttSession {
+    fn open(_cfg: neakasa.mqtt.ConnectConfig) -> u64 fails { neakasa.Error } {
+        fail neakasa.Error.Mqtt
+    }
+    fn subscribe(_handle: u64, _topic: str, _qos: u8) fails { neakasa.Error } {
+        fail neakasa.Error.Mqtt
+    }
+    fn publish(_handle: u64, _topic: str, _payload: Vec<u8>, _qos: u8) fails { neakasa.Error } {
+        fail neakasa.Error.Mqtt
+    }
+    fn poll_message(_handle: u64, _timeout_ms: u64) -> neakasa.mqtt.PollOutcome fails { neakasa.Error } {
+        .Closed
+    }
+    fn close(_handle: u64) {}
+}
+
+test "help and missing state work without python or network" {
+    let http_cfg = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move http_cfg), DummyMqtt } {
+        provide { std.sys.Stdio.Capture } {
+            let code = neakasa.cli.run_with_args(["--help"])
+            assert code == 0
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            for name in ["cats", "status", "history", "properties", "set-cat-weight", "watch"] {
+                assert text.contains(name)
+            }
+        }
+    }
+
+    let http_cfg2 = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move http_cfg2), DummyMqtt } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp = std.r#test.TempDir.with_prefix("neakasa-cli-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let code = neakasa.cli.run_with_args(["--state-dir", tmp.path(), "cats"])
+            assert code == 1
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let err_out = std.sys.Stdio.Capture.stderr_text()?
+            assert err_out.is_empty()
+            let parsed = neakasa.json.loads_str(out)?
+            assert neakasa.json.val_str(neakasa.json.field(parsed, "error")) == "StateError"
+        }
+    }
+}
+
+test "state endpoint guard prevents sending saved credentials to other hosts" {
+    let http_cfg = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move http_cfg), DummyMqtt } {
+        provide { std.sys.Stdio.Capture } {
+            let f = neakasa.state.read_json_value("tests/fixtures/android.json")?
+            let login = neakasa.LoginResult.from_api(neakasa.json.field(f, "user"))?
+            let tmp = std.r#test.TempDir.with_prefix("neakasa-guard-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            neakasa.state.save_session(tmp.path(), login, "https://example.invalid/api")?
+            let code = neakasa.cli.run_with_args(["--state-dir", tmp.path(), "cats"])
+            assert code == 1
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let parsed = neakasa.json.loads_str(out)?
+            assert neakasa.json.val_str(neakasa.json.field(parsed, "error")) == "ValidationError"
+            assert !out.contains("test-token")
+        }
+    }
+}
+
+test "cli cats command formats json output and persists session" {
+    let cats_body = "{\"code\":0,\"data\":[{\"id\":7,\"name\":\"Mochi\",\"weight\":4.8,\"unit\":\"kg\",\"gender\":2,\"enabled\":1}]}"
+    let http_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Prefix { prefix: "/api/catbox/cat/list" }, 200, cats_body))
+
+    provide { std.sys.Host, http.Client.Stub(move http_cfg), DummyMqtt } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp = std.r#test.TempDir.with_prefix("neakasa-cats-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let login = neakasa.LoginResult {
+                user_id: "456",
+                user_token: "tok-1",
+                aes_key: "0123456789abcdef",
+                aes_iv: "abcdef0123456789",
+                iot_token: "iot-1",
+            }
+            neakasa.state.save_session(tmp.path(), login, neakasa.Region.Us.web_url())?
+            std.sys.write_text(
+                std.path.join(tmp.path(), "device.json"),
+                "{\"iotId\":\"iot-1\",\"deviceName\":\"BOX01\",\"productName\":\"M1\",\"owned\":1}",
+            )?
+            let code = neakasa.cli.run_with_args(["--state-dir", tmp.path(), "cats"])
+            assert code == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let arr = std.json.Value.parse(out)?
+            assert arr.is_array()
+            assert arr.len() == 1
+            let row = neakasa.json.list_items(arr)[0]
+            assert neakasa.json.val_str(neakasa.json.field(row, "device_name")) == "BOX01"
+            let cats = neakasa.json.list_items(neakasa.json.field(row, "cats"))
+            assert cats.len() == 1
+            assert neakasa.json.val_str(neakasa.json.field(cats[0], "name")) == "Mochi"
+        }
+    }
+}
+
+test "cli set-cat-weight verifies updated weight and rejects unknown cat id" {
+    let cats_body = "{\"code\":0,\"data\":[{\"id\":7,\"name\":\"Mochi\",\"weight\":4.8,\"unit\":\"kg\",\"gender\":2,\"enabled\":1}]}"
+    let http_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Prefix { prefix: "/api/catbox/cat/list" }, 200, cats_body))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/api/catbox/cat/update" }, 200, "{\"code\":0,\"data\":{}}"))
+
+    provide { std.sys.Host, http.Client.Stub(move http_cfg), DummyMqtt } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp = std.r#test.TempDir.with_prefix("neakasa-wt-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let login = neakasa.LoginResult {
+                user_id: "456",
+                user_token: "tok-1",
+                aes_key: "0123456789abcdef",
+                aes_iv: "abcdef0123456789",
+                iot_token: "iot-1",
+            }
+            neakasa.state.save_session(tmp.path(), login, neakasa.Region.Us.web_url())?
+            std.sys.write_text(
+                std.path.join(tmp.path(), "device.json"),
+                "{\"iotId\":\"iot-1\",\"deviceName\":\"BOX01\",\"productName\":\"M1\",\"owned\":1}",
+            )?
+            // Unknown cat id fails with ValidationError before writing.
+            let bad = neakasa.cli.run_with_args([
+                "--state-dir", tmp.path(),
+                "set-cat-weight", "--cat-id", "99", "--weight", "4.8", "--unit", "kg", "--zone-seconds", "-18000",
+            ])
+            assert bad == 1
+            let out_bad = std.sys.Stdio.Capture.stdout_text()?
+            let parsed_bad = neakasa.json.loads_str(out_bad)?
+            assert neakasa.json.val_str(neakasa.json.field(parsed_bad, "error")) == "ValidationError"
+        }
+    }
+
+    let http_cfg2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Prefix { prefix: "/api/catbox/cat/list" }, 200, cats_body))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/api/catbox/cat/update" }, 200, "{\"code\":0,\"data\":{}}"))
+
+    provide { std.sys.Host, http.Client.Stub(move http_cfg2), DummyMqtt } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp = std.r#test.TempDir.with_prefix("neakasa-wt-ok-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let login = neakasa.LoginResult {
+                user_id: "456",
+                user_token: "tok-1",
+                aes_key: "0123456789abcdef",
+                aes_iv: "abcdef0123456789",
+                iot_token: "iot-1",
+            }
+            neakasa.state.save_session(tmp.path(), login, neakasa.Region.Us.web_url())?
+            std.sys.write_text(
+                std.path.join(tmp.path(), "device.json"),
+                "{\"iotId\":\"iot-1\",\"deviceName\":\"BOX01\",\"productName\":\"M1\",\"owned\":1}",
+            )?
+            let ok = neakasa.cli.run_with_args([
+                "--state-dir", tmp.path(),
+                "set-cat-weight", "--cat-id", "7", "--weight", "4.8", "--unit", "kg", "--zone-seconds", "-18000",
+            ])
+            assert ok == 0
+            let out_ok = std.sys.Stdio.Capture.stdout_text()?
+            let arr = std.json.Value.parse(out_ok)?
+            let row = neakasa.json.list_items(arr)[0]
+            let upd = neakasa.json.field(row, "updated")
+            assert neakasa.json.val_str(neakasa.json.field(upd, "name")) == "Mochi"
+            assert neakasa.json.field(upd, "verified").as_bool() == .Some(true)
+        }
+    }
+}

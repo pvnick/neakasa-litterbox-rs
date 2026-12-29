@@ -1,0 +1,272 @@
+// Defensive JSON accessors and helpers matching the reference SDK's boundary behavior.
+namespace neakasa.json
+
+pub fn loads(bytes: [u8]) -> std.json.Value fails { neakasa.Error } {
+    let parsed = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => fail neakasa.Error.InvalidResponse,
+    }
+    expect_object(move parsed)?
+}
+
+pub fn loads_str(text: str) -> std.json.Value fails { neakasa.Error } {
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail neakasa.Error.InvalidResponse,
+    }
+    expect_object(move parsed)?
+}
+
+pub fn expect_object(move value: std.json.Value) -> std.json.Value fails { neakasa.Error } {
+    if value.is_object() {
+        value
+    } else {
+        fail neakasa.Error.InvalidResponse
+    }
+}
+
+pub fn field(data: std.json.Value, key: str) -> std.json.Value {
+    match data.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn get_str(data: std.json.Value, key: str, default: str) -> str {
+    match data.get_view(key) {
+        .Some(v) => v.as_str() ?? default.clone(),
+        .None => default.clone(),
+    }
+}
+
+pub fn get_int(data: std.json.Value, key: str, default: i64) -> i64 {
+    match data.get_view(key) {
+        .Some(v) => val_int_or(v.to_owned(), default),
+        .None => default,
+    }
+}
+
+pub fn get_float(data: std.json.Value, key: str, default: f64) -> f64 {
+    match data.get_view(key) {
+        .Some(v) => val_float_or(v.to_owned(), default),
+        .None => default,
+    }
+}
+
+pub fn get_object(data: std.json.Value, key: str) -> std.json.Value {
+    match data.get_view(key) {
+        .Some(v) if v.is_object() => v.to_owned(),
+        _ => empty_object(),
+    }
+}
+
+pub fn val_int(v: std.json.Value) -> i64 {
+    val_int_or(v, 0)
+}
+
+pub fn val_int_or(v: std.json.Value, default: i64) -> i64 {
+    if v.as_i64() is .Some(n) {
+        return n
+    }
+    if v.as_bool() is .Some(b) {
+        return if b { 1 } else { 0 }
+    }
+    if v.as_str() is .Some(s) {
+        return std.num.parse_i64(s.trim()) ?? default
+    }
+    default
+}
+
+pub fn val_float(v: std.json.Value) -> f64 {
+    let n = val_float_or(v, 0.0)
+    if std.f64.is_finite(n) { n } else { 0.0 }
+}
+
+pub fn val_float_or(v: std.json.Value, default: f64) -> f64 {
+    if v.as_f64() is .Some(n) {
+        return n
+    }
+    if v.as_bool() is .Some(b) {
+        return if b { 1.0 } else { 0.0 }
+    }
+    if v.as_str() is .Some(s) {
+        return std.num.parse_f64(s.trim()) ?? default
+    }
+    default
+}
+
+pub fn val_str(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+pub fn is_int_value(v: std.json.Value) -> bool {
+    v.as_i64().is_some()
+}
+
+pub fn eq_i64(v: std.json.Value, target: i64) -> bool {
+    match v.as_i64() {
+        .Some(n) => n == target,
+        .None => false,
+    }
+}
+
+pub fn str_val(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn bool_val(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn i64_val(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn f64_val(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+pub fn list_val(items: Vec<std.json.Value>) -> std.json.Value {
+    let owned = items.clone()
+    std.json.Value.List { items: owned.items }
+}
+
+pub fn empty_object() -> std.json.Value {
+    let ob = std.json.object()
+    ob.finish()
+}
+
+pub fn obj_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                out.push((keys[i].clone(), values[i].clone()))
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn obj_with_field(base: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let ob = std.json.object()
+    let replaced = false
+    for entry in obj_entries(base) {
+        if entry.0 == key {
+            ob.push(key.clone(), val.clone())
+            replaced = true
+        } else {
+            ob.push(entry.0.clone(), entry.1.clone())
+        }
+    }
+    if !replaced {
+        ob.push(key.clone(), val.clone())
+    }
+    ob.finish()
+}
+
+pub fn obj_without_field(base: std.json.Value, key: str) -> std.json.Value {
+    let ob = std.json.object()
+    for entry in obj_entries(base) {
+        if entry.0 != key {
+            ob.push(entry.0.clone(), entry.1.clone())
+        }
+    }
+    ob.finish()
+}
+
+pub fn object_list(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for item in list_items(v) {
+        if item.is_object() {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn objects_strict(v: std.json.Value) -> Vec<std.json.Value> fails { neakasa.Error } {
+    if !v.is_array() {
+        fail neakasa.Error.InvalidResponse
+    }
+    object_list(v)
+}
+
+pub fn nonempty_str(v: std.json.Value) -> str fails { neakasa.Error } {
+    match v.as_str() {
+        .Some(s) if !s.is_empty() => s,
+        _ => fail neakasa.Error.InvalidResponse,
+    }
+}
+
+pub fn format_pretty(v: std.json.Value) -> str fails { neakasa.Error } {
+    try {
+        std.json.format_pretty(v.encode())?
+    } catch {
+        std.json.Bad { .. } => fail neakasa.Error.InvalidResponse,
+    }
+}
+
+pub fn values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Number { .. }, .Number { .. }) => {
+            if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) {
+                return x == y
+            }
+            if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) {
+                return x == y
+            }
+            a.encode() == b.encode()
+        },
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !values_equal(xs[i].clone(), ys[i].clone()) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Object { .. }, .Object { .. }) => {
+            let ea = obj_entries(a)
+            let eb = obj_entries(b)
+            if ea.len() != eb.len() {
+                return false
+            }
+            for item in ea {
+                match b.get_view(item.0) {
+                    .Some(vb) => {
+                        if !values_equal(item.1.clone(), vb.to_owned()) {
+                            return false
+                        }
+                    },
+                    .None => return false,
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
